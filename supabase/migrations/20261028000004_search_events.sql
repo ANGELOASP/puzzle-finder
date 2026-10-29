@@ -1,5 +1,5 @@
 -- PuzzleFinder: eventos de busca para medir o acerto real e aprender (aprendizado contínuo).
--- Cada usuário vê e grava só os próprios eventos. Pode rodar mais de uma vez.
+-- Cada usuário vê e grava só os próprios eventos.
 create table if not exists public.search_events (
   id uuid primary key default gen_random_uuid(),
   created_at timestamp with time zone default now(),

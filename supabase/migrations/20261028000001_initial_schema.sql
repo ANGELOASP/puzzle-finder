@@ -1,5 +1,5 @@
 -- PuzzleFinder: cada usuario logado (Supabase Auth) ve e cadastra so os proprios dados.
--- Pode ser rodado mais de uma vez: cria o que falta e troca as politicas antigas.
+-- Migration inicial: tabelas, policies e bucket privado do app.
 
 -- 1. Bucket PRIVADO para as fotos das caixas. Cada usuario grava em "<user_id>/arquivo.jpg".
 insert into storage.buckets (id, name, public)

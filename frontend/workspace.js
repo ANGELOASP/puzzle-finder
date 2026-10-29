@@ -34,6 +34,7 @@ const Workspace = (() => {
   function onGridMode(on) {
     (on ? $('photosSlotGrid') : $('photosSlotLegacy')).appendChild($('photosBlock'));
     (on ? $('findSlotGrid') : $('findSlotLegacy')).appendChild($('findControls'));
+    $('findSearchModeRow').classList.toggle('hidden', !on);
     $('setupWizard').classList.toggle('hidden', !on);
     $('checkTarget').querySelector('span').textContent = on ? 'Escolha a peça no mapa' : 'Marque um ponto na caixa';
     state.located = null;
@@ -754,11 +755,12 @@ const Workspace = (() => {
   // Buraco → peça: a célula é fixa, as candidatas são peças das fotos
   function openFindResults(data, cell, extra = {}) {
     if (!data.candidates || !data.candidates.length) {
-      notify(extra.remaining ? 'Nenhuma peça parecida nas primeiras fotos. Toque em "Procurar nas outras fotos".' : 'Nenhuma peça parecida nas fotos.', 'info');
+      notify(extra.remaining ? 'Nenhuma peça parecida nas fotos analisadas. Toque em "Procurar nas outras fotos".' : 'Nenhuma peça parecida nas fotos.', 'info');
       return;
     }
     state.cmp = {
       kind: 'find', mode: extra.mode || 'art', cell, items: data.candidates, index: 0, confident: data.confident, hole: data.hole, photos: data.photos,
+      partial: Boolean(data.partial),
       remaining: extra.remaining || 0, more: extra.more || null, rejectedSigs: new Set(), loadingMore: false,
     };
     state.photoZoom = false;
@@ -776,13 +778,14 @@ const Workspace = (() => {
       const r = await c.more();
       if (state.cmp !== c) return false;
       c.remaining = r.remaining;
+      c.partial = Boolean(r.data && r.data.partial);
+      c.confident = Boolean(r.data && r.data.confident);
+      if (r.data) c.photos = r.data.photos;
       if (!r.remaining) c.more = null;
       const fresh = (r.data ? r.data.candidates : []).filter((x) => !(x.sig && c.rejectedSigs.has(x.sig)));
       if (fresh.length) {
         c.items = fresh;
         c.index = 0;
-        c.confident = r.data.confident;
-        c.photos = r.data.photos;
       }
       return fresh.length > 0;
     } catch (err) {
@@ -855,7 +858,9 @@ const Workspace = (() => {
 
     const badge = $('cmpBadge');
     badge.className = `chip ${conf === 'sure' ? 'chip-sure' : conf === 'maybe' ? 'chip-maybe' : 'chip-low'}`;
-    badge.textContent = conf === 'sure' ? 'Muito provável' : conf === 'maybe' ? 'Possível' : 'Pouco provável';
+    badge.textContent = c.kind === 'find' && c.partial && c.index === 0
+      ? 'Resultado parcial'
+      : conf === 'sure' ? 'Muito provável' : conf === 'maybe' ? 'Possível' : 'Pouco provável';
 
     const notes = [];
     if (c.kind === 'find' && c.index === 0 && c.mode !== 'hole') {
@@ -875,8 +880,8 @@ const Workspace = (() => {
     moreRow.classList.toggle('hidden', !showMore);
     moreRow.classList.toggle('flex', showMore);
     if (showMore) {
-      $('cmpMoreText').textContent = c.confident
-        ? `A busca parou na foto ${item.photo + 1}: a peça é muito provável. Faltam ${c.remaining} ${c.remaining === 1 ? 'foto' : 'fotos'} sem olhar.`
+      $('cmpMoreText').textContent = c.partial
+        ? `Resultado rápido e parcial: faltam ${c.remaining} ${c.remaining === 1 ? 'foto' : 'fotos'} sem comparar.`
         : `Ainda faltam ${c.remaining} ${c.remaining === 1 ? 'foto' : 'fotos'} sem olhar.`;
       $('cmpMore').disabled = c.loadingMore;
       $('cmpMore').textContent = c.loadingMore ? 'Procurando…' : `Procurar nas outras ${c.remaining}`;

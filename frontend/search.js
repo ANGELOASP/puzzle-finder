@@ -162,7 +162,7 @@ const Search = (() => {
   const localToGlobal = (part, local) => idxOf(part.photos[local] || part.photos[0]);
 
   // Buraco → peça: junta as candidatas de todos os lotes e refaz a confiança na lista geral
-  function mergeFindCell(parts) {
+  function mergeFindCell(parts, { complete = true, allowPartialConfidence = false } = {}) {
     const ok = okParts(parts);
     if (!ok.length) return null;
     const cands = [];
@@ -174,11 +174,13 @@ const Search = (() => {
     cands.sort((a, b) => b.score - a.score);
     const top = cands.slice(0, 5).map((c, i) => ({ ...c, rank: i + 1 }));
     // Mesmo critério do servidor (margem de 12 pontos sobre a 2ª), agora contra as candidatas de todos os lotes
-    const confident = Boolean(top[0] && top[0].batchConfident && (top.length < 2 || top[0].score - top[1].score >= 12));
+    const confident = Boolean((complete || allowPartialConfidence) && top[0] && top[0].batchConfident
+      && (top.length < 2 || top[0].score - top[1].score >= 12));
     return {
       ...ok[0].data,
       candidates: top,
       confident,
+      partial: !complete,
       pieces_detected: detected(parts),
       photos: photosSummary(parts),
       annotated_tables: ok.flatMap((part) => (part.data.annotated_tables || []).map((x) => ({ ...x, photo: localToGlobal(part, x.photo) }))),

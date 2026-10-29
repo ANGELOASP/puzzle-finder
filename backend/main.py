@@ -119,11 +119,8 @@ engine = PuzzleEngine()
 
 # Login: a API só atende quem tem sessão válida no Supabase Auth (mesmo projeto do frontend).
 # URL e anon key são públicas; REQUIRE_AUTH=false desliga a checagem (desenvolvimento local).
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://gfjxcsvxhaojbtuixpjh.supabase.co").rstrip("/")
-SUPABASE_ANON_KEY = os.environ.get(
-    "SUPABASE_ANON_KEY",
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imdmanhjc3Z4aGFvamJ0dWl4cGpoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTEyMzU5NjYsImV4cCI6MjEwNjgxMTk2Nn0.gKx3hutXIkemUfVR_O7MFnibpUxY_tYslNSY1D1M4ds",
-)
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_ANON_KEY = os.environ.get("SUPABASE_ANON_KEY", "")
 REQUIRE_AUTH = os.environ.get("REQUIRE_AUTH", "true").lower() != "false"
 piece_bank.configure(SUPABASE_URL, SUPABASE_ANON_KEY)
 # O scanner manda vários quadros por segundo: guarda tokens já validados por alguns minutos
@@ -150,6 +147,8 @@ def require_user(authorization: Optional[str] = Header(None)) -> Optional[str]:
     """Dependência: devolve o id do usuário logado (ou None com REQUIRE_AUTH=false)."""
     if not REQUIRE_AUTH:
         return None
+    if not SUPABASE_URL or not SUPABASE_ANON_KEY:
+        raise HTTPException(status_code=503, detail="A autenticação do Supabase não está configurada.")
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Faça login para usar o PuzzleFinder.")
     token = authorization[7:].strip()
@@ -837,4 +836,3 @@ def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
         x, y, w, h = ranked[0]["piece"]["bbox"]
         result["piece_crop_base64"] = cv2_to_base64_jpeg(photos[best_photo].image[y:y + h, x:x + w])
     return result
-

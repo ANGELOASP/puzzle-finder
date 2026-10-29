@@ -109,9 +109,10 @@ document.getElementById('btnCloseIosBanner').addEventListener('click', () => ios
 // ==========================================
 // 4. CONFIGURAÇÕES E STATUS DOS SERVIÇOS
 // ==========================================
-const DEFAULT_API_URL = 'https://puzzle-finder-api.onrender.com';
-const DEFAULT_SUPABASE_URL = 'https://gfjxcsvxhaojbtuixpjh.supabase.co';
-const DEFAULT_SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imdmanhjc3Z4aGFvamJ0dWl4cGpoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTEyMzU5NjYsImV4cCI6MjEwNjgxMTk2Nn0.gKx3hutXIkemUfVR_O7MFnibpUxY_tYslNSY1D1M4ds';
+const RUNTIME_CONFIG = window.PUZZLEFINDER_CONFIG || {};
+const DEFAULT_API_URL = RUNTIME_CONFIG.apiUrl || '';
+const DEFAULT_SUPABASE_URL = RUNTIME_CONFIG.supabaseUrl || '';
+const DEFAULT_SUPABASE_KEY = RUNTIME_CONFIG.supabaseAnonKey || '';
 
 const settingsDialog = document.getElementById('settingsDialog');
 const btnOpenSettings = document.getElementById('btnOpenSettings');
@@ -286,6 +287,13 @@ function initSupabase() {
   if (authSubscription) {
     authSubscription.unsubscribe();
     authSubscription = null;
+  }
+
+  if (!url || !key) {
+    supabaseClient = null;
+    setServiceStatus('db', 'error', 'Configuração pendente');
+    showAuthView('login', 'O projeto Supabase ainda não foi configurado. Abra Configurações para informar a URL e a anon key.');
+    return;
   }
 
   if (!window.supabase) {
@@ -1446,24 +1454,34 @@ btnFind.addEventListener('click', async () => {
       return;
     }
     const path = `/api/${byCell ? 'find-cell' : 'find-piece'}`;
+    const fastSearch = byCell && document.getElementById('findSearchMode').value === 'fast';
     const build = (chunk) => (byCell ? buildFindCellForm(chunk, { annotate: false }) : buildFindPieceForm(chunk.map(p => p.blob)));
     const progress = ({ from, to, total }) => {
       if (total <= PHOTOS_PER_REQUEST) return;
       loadingText.textContent = `Analisando as fotos ${from + 1}–${to} de ${total}…`;
-      loadingSubtext.textContent = `Para sozinho quando a peça for muito provável. ${Math.ceil(total / PHOTOS_PER_REQUEST)} lotes de até ${PHOTOS_PER_REQUEST} fotos.`;
+      loadingSubtext.textContent = fastSearch
+        ? `A busca rápida pode parar antes de comparar todas as fotos. ${Math.ceil(total / PHOTOS_PER_REQUEST)} lotes de até ${PHOTOS_PER_REQUEST} fotos.`
+        : `Comparando todas as fotos para montar o ranking completo. ${Math.ceil(total / PHOTOS_PER_REQUEST)} lotes de até ${PHOTOS_PER_REQUEST} fotos.`;
     };
     const errorText = 'Não foi possível encontrar a peça correspondente.';
     const parts = [];
-    // No mapa a tela de comparação não usa as fotos anotadas (resposta bem menor) e a busca para na 1ª "muito provável"
+    // O modo rápido pode parar cedo; o completo compara todos os lotes antes de avaliar o resultado.
     const first = await Search.run(path, active, build, {
       parts, errorText, onBatch: progress,
-      stopWhen: byCell ? (ps) => Boolean((Search.mergeFindCell(ps) || {}).confident) : null,
+      stopWhen: fastSearch
+        ? (ps) => Boolean((Search.mergeFindCell(ps, { complete: false, allowPartialConfidence: true }) || {}).confident)
+        : null,
     });
-    const data = byCell ? Search.mergeFindCell(parts) : Search.mergeFindPiece(parts);
+    const data = byCell
+      ? Search.mergeFindCell(parts, { complete: first.remaining.length === 0 })
+      : Search.mergeFindPiece(parts);
     // Depois de parar cedo: procura nas fotos que sobraram, a pedido (botão na tela de comparação)
     const more = first.remaining.length ? async () => {
       const r = await Search.run(path, active, build, { parts, errorText, onBatch: progress });
-      return { data: Search.mergeFindCell(parts), remaining: r.remaining.length };
+      return {
+        data: Search.mergeFindCell(parts, { complete: r.remaining.length === 0 }),
+        remaining: r.remaining.length,
+      };
     } : null;
     setServiceStatus('api', 'ok', 'Online');
     hide(apiNotice, 'flex');
