@@ -49,3 +49,23 @@ npm run build:frontend
 ```
 
 Serve `frontend/dist/` with a static file server. For local API development, install `backend/requirements.txt` and run Uvicorn from `backend/`.
+
+## Search quality and performance measurements
+
+The app records a search ID, the user's confirmed/rejected candidate ranks, browser request time, and server timings for
+queue wait, segmentation, color normalization, ranking, and annotation. Timing data is stored with the existing
+`search_events` payload. Per-batch counts and color-normalizer availability are included to check whether batched
+results are being scored under different calibration conditions; images and image bytes are not included.
+
+To establish a real-world baseline:
+
+1. Export learning events from the app's learning panel on the device used for the tests.
+2. Keep the export private; it includes puzzle and decision metadata.
+3. Run `npm run analyze:search -- <learning-export.json>`.
+
+The report measures top-1 accuracy and recall@5 on the first displayed candidate list for searches where a candidate
+was eventually confirmed. Continued searches are kept in the same search group but do not turn a later list's rank 1
+into a top-1 success for the initial list. Searches with no confirmed candidate are reported separately as unresolved.
+It also reports the rejected confident top-1 rate, request latency percentiles, and median server-stage timings.
+Compare at least 30-50 labeled searches before changing matching weights; include different lighting, puzzle art,
+piece sizes, and camera conditions.

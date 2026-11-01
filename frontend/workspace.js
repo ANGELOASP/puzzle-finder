@@ -761,6 +761,7 @@ const Workspace = (() => {
     state.cmp = {
       kind: 'find', mode: extra.mode || 'art', cell, items: data.candidates, index: 0, confident: data.confident, hole: data.hole, photos: data.photos,
       partial: Boolean(data.partial),
+      searchMetrics: data.search_metrics || null,
       remaining: extra.remaining || 0, more: extra.more || null, rejectedSigs: new Set(), loadingMore: false,
     };
     state.photoZoom = false;
@@ -780,6 +781,7 @@ const Workspace = (() => {
       c.remaining = r.remaining;
       c.partial = Boolean(r.data && r.data.partial);
       c.confident = Boolean(r.data && r.data.confident);
+      c.searchMetrics = r.data && r.data.search_metrics || c.searchMetrics;
       if (r.data) c.photos = r.data.photos;
       if (!r.remaining) c.more = null;
       const fresh = (r.data ? r.data.candidates : []).filter((x) => !(x.sig && c.rejectedSigs.has(x.sig)));
@@ -807,7 +809,13 @@ const Workspace = (() => {
     // A candidata que ficou com a peça vem primeiro; as outras seguem na ordem de semelhança
     const { cand } = placeOf(piece);
     const items = cand ? [cand, ...live.filter((c) => c !== cand)] : live;
-    state.cmp = { kind: 'locate', piece, items, index: 0 };
+    state.cmp = {
+      kind: 'locate',
+      piece,
+      items,
+      index: 0,
+      searchMetrics: state.located.search_metrics || null,
+    };
     state.photoZoom = false;
     renderCompare();
     renderMarks();
@@ -1054,7 +1062,16 @@ const Workspace = (() => {
     const mode = c.kind === 'locate' ? 'locate' : c.mode === 'hole' ? 'hole' : 'find';
     const conf = c.kind === 'find' ? (c.index === 0 && c.confident ? 'sure' : item.score >= 70 ? 'maybe' : 'low') : confOf(c.piece, item);
     const cell = cmpCell();
-    Learn.log(mode, outcome, { rank: c.index + 1, conf, score: item.score, cell: cell.row * currentPuzzle.cols + cell.col, rotation: item.rotation_deg, shapeOk: item.shape_ok, n: c.items.length });
+    Learn.log(mode, outcome, {
+      rank: c.index + 1,
+      conf,
+      score: item.score,
+      cell: cell.row * currentPuzzle.cols + cell.col,
+      rotation: item.rotation_deg,
+      shapeOk: item.shape_ok,
+      n: c.items.length,
+      search_metrics: c.searchMetrics,
+    });
   }
 
   $('cmpNo').addEventListener('click', async () => {

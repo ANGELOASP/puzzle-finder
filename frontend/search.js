@@ -86,19 +86,39 @@ const Search = (() => {
    * `stopWhen(parts)`: devolve true para parar antes do fim; o resultado traz as fotos que sobraram em `remaining`.
    */
   async function run(path, photos, buildForm, { parts = [], timeoutMs = 120000, errorText, onBatch, onPart, stopWhen } = {}) {
+    if (!parts.searchMetrics) {
+      // Preserva o mesmo grupo quando o usuário continua um resultado parcial.
+      parts.searchMetrics = {
+        searchId: newId(),
+        requestCount: 0,
+        batchCount: 0,
+        requestMs: 0,
+        serverTimingMs: {},
+        batchDiagnostics: [],
+      };
+    }
+    const metrics = parts.searchMetrics;
     const done = new Set(parts.flatMap((p) => p.photos));
     const todo = photos.filter((p) => !done.has(p));
     let skipped = 0, lastError = null;
     for (let start = 0; start < todo.length; start += PHOTOS_PER_REQUEST) {
       const chunk = todo.slice(start, start + PHOTOS_PER_REQUEST);
       if (onBatch) onBatch({ from: done.size + start, to: done.size + start + chunk.length, total: photos.length });
+      metrics.batchCount++;
+      const batchStarted = performance.now();
       const send = async () => {
         const rid = newId();
         const stop = watchQueue(rid);
         try {
-          return await fetchWithRetry(`${getApiUrl()}${path}`, {
-            method: 'POST', headers: { ...(await authHeaders()), 'X-Request-Id': rid, ...(currentPuzzle ? { 'X-Puzzle-Id': currentPuzzle.id } : {}) }, body: await buildForm(chunk),
+          const response = await fetchWithRetry(`${getApiUrl()}${path}`, {
+            method: 'POST', headers: {
+              ...(await authHeaders()),
+              'X-Request-Id': rid,
+              ...(currentPuzzle ? { 'X-Puzzle-Id': currentPuzzle.id } : {}),
+            }, body: await buildForm(chunk),
           }, timeoutMs);
+          metrics.requestCount++;
+          return response;
         } finally { stop(); }
       };
       let res = await send();
@@ -115,15 +135,28 @@ const Search = (() => {
         chunk.forEach((p) => { if (!p.key || missing.includes(p.key)) p.key = null; });
         res = await send();
       }
+      metrics.requestMs += performance.now() - batchStarted;
       if (res.status === 404) {
         skipped += chunk.length;
         lastError = new Error(await apiErrorMessage(res, errorText));
-        parts.push({ photos: chunk, data: null });
+        parts.push({ photos: chunk, data: null, requestMs: performance.now() - batchStarted });
         if (onPart) onPart(parts);
         continue;
       }
       if (!res.ok) throw new Error(await apiErrorMessage(res, errorText));
       const data = await res.json();
+      for (const [name, value] of Object.entries(data.timing || {})) {
+        if (typeof value === 'number' && Number.isFinite(value)) {
+          metrics.serverTimingMs[name] = (metrics.serverTimingMs[name] || 0) + value;
+        }
+      }
+      metrics.batchDiagnostics.push({
+        batch: metrics.batchCount,
+        photo_count: chunk.length,
+        pieces_detected: Number(data.pieces_detected) || 0,
+        color_normalizer_used: data.calibration && data.calibration.color_normalizer_used,
+        calibration_pairs: data.calibration && Number(data.calibration.pairs) || 0,
+      });
       if (data.box_key) grid.artKey = data.box_key;
       chunk.forEach((p, i) => {
         const info = (data.photos || [])[i];
@@ -131,7 +164,7 @@ const Search = (() => {
         p.pieceCount = info.pieces;
         if (info.key) p.key = info.key; // da próxima vez o app manda só a chave
       });
-      parts.push({ photos: chunk, data });
+      parts.push({ photos: chunk, data, requestMs: performance.now() - batchStarted });
       if (onPart) onPart(parts);
       const rest = todo.slice(start + PHOTOS_PER_REQUEST);
       if (rest.length && stopWhen && stopWhen(parts)) return { parts, stopped: true, remaining: rest, skipped };
@@ -141,6 +174,21 @@ const Search = (() => {
       notify(`${skipped} ${skipped === 1 ? 'foto não teve' : 'fotos não tiveram'} peças aproveitáveis e ${skipped === 1 ? 'ficou' : 'ficaram'} de fora.`, 'info', 6000);
     }
     return { parts, stopped: false, remaining: [], skipped };
+  }
+
+  function searchMetrics(parts) {
+    const metrics = parts.searchMetrics;
+    if (!metrics) return null;
+    return {
+      search_id: metrics.searchId,
+      batch_count: metrics.batchCount,
+      request_count: metrics.requestCount,
+      request_ms: Math.round(metrics.requestMs),
+      batch_diagnostics: metrics.batchDiagnostics,
+      server_timing_ms: Object.fromEntries(
+        Object.entries(metrics.serverTimingMs).map(([name, value]) => [name, Math.round(value * 10) / 10]),
+      ),
+    };
   }
 
   // ---------- Juntar os lotes ----------
@@ -183,6 +231,7 @@ const Search = (() => {
       partial: !complete,
       pieces_detected: detected(parts),
       photos: photosSummary(parts),
+      search_metrics: { ...searchMetrics(parts), partial: !complete },
       annotated_tables: ok.flatMap((part) => (part.data.annotated_tables || []).map((x) => ({ ...x, photo: localToGlobal(part, x.photo) }))),
     };
   }
@@ -202,6 +251,7 @@ const Search = (() => {
       candidates: d.candidates ? d.candidates.map((c) => ({ ...c, photo: localToGlobal(best, c.photo) })) : undefined,
       pieces_detected: detected(parts),
       photos: photosSummary(parts),
+      search_metrics: searchMetrics(parts),
     };
   }
 
@@ -230,6 +280,7 @@ const Search = (() => {
       confident: top[0].score >= 90,
       pieces_detected: detected(parts),
       photos: photosSummary(parts),
+      search_metrics: searchMetrics(parts),
     };
   }
 
@@ -245,6 +296,7 @@ const Search = (() => {
       })),
       pieces_detected: detected(parts),
       photos: photosSummary(parts),
+      search_metrics: searchMetrics(parts),
     };
   }
 

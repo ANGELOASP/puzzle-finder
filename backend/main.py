@@ -78,9 +78,17 @@ request_id_var = contextvars.ContextVar("request_id", default=None)
 def heavy(fn):
     """Roda a análise na fila (uma por vez) e libera a memória no fim, mesmo se der erro."""
     def run(*args, **kwargs):
+        queued_at = time.perf_counter()
         def job():
+            started_at = time.perf_counter()
             try:
-                return fn(*args, **kwargs)
+                result = fn(*args, **kwargs)
+                if isinstance(result, dict):
+                    timing = dict(result.get("timing") or {})
+                    timing["queue_wait_ms"] = round((started_at - queued_at) * 1000, 1)
+                    timing["compute_ms"] = round((time.perf_counter() - started_at) * 1000, 1)
+                    result["timing"] = timing
+                return result
             finally:
                 release_memory()
         return JOB_QUEUE.run(request_id_var.get(), job)
@@ -408,8 +416,11 @@ async def find_piece(
 def process_find_piece(tables, box_bytes, board_bytes,
                        target_x_ratio, target_y_ratio, board_x_ratio, board_y_ratio,
                        total_pieces, annotate):
+    timing = {}
+    stage_started = time.perf_counter()
     # 1. Separa as peças soltas de todas as fotos
     photos, pieces = segment_tables(tables, need_image=True)
+    timing["segment_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
 
     box_patch = None
     slot_contour = None
@@ -433,7 +444,9 @@ def process_find_piece(tables, box_bytes, board_bytes,
         raise HTTPException(status_code=400, detail="Marque o buraco no tabuleiro ou o ponto na imagem da caixa.")
 
     # 4. Encontra a melhor peça combinando Formato das Bordas + Textura da Arte
+    stage_started = time.perf_counter()
     match = engine.match_target(box_patch, pieces, slot_contour=slot_contour)
+    timing["match_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     if not match:
         raise HTTPException(status_code=404, detail="Não foi possível identificar a peça procurada.")
 
@@ -452,6 +465,7 @@ def process_find_piece(tables, box_bytes, board_bytes,
         "bbox": bbox,
         "frame_size": list(photos[best_piece["photo"]].original_size),
         "photos": photos_summary(photos),
+        "timing": timing,
     }
     # O scanner em tempo real só precisa das coordenadas: pular as imagens economiza banda a cada quadro
     if annotate:
@@ -573,7 +587,7 @@ def process_locate_pieces(tables, box_bytes, cols, rows, scan_map, piece_mm, top
     return {
         "pieces": out,
         "pieces_detected": len(pieces),
-        "calibration": {"pairs": calib_used},
+        "calibration": {"pairs": calib_used, "color_normalizer_used": color_tf is not None},
         "photos": photos_summary(photos),
         "missing_cells": scan_map.count("0") if scan_map and len(scan_map) == cols * rows else cols * rows,
     }
@@ -690,15 +704,25 @@ async def local_search_endpoint(
 
 
 def process_local_search(tables, hole_bytes, seed, piece_mm, top_k):
+    timing = {}
+    stage_started = time.perf_counter()
     hole_img = img_bytes_to_cv2(hole_bytes, 1600)
+    timing["decode_hole_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
+    stage_started = time.perf_counter()
     try:
         hole = local_search.segment_hole(hole_img, seed)
     except local_search.HoleError as err:
         raise HTTPException(status_code=422, detail=str(err))
+    timing["segment_hole_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
+    stage_started = time.perf_counter()
     photos, pieces = segment_tables(tables, piece_mm)
+    timing["segment_tables_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
+    stage_started = time.perf_counter()
     ranked = local_search.search(hole, pieces, top_k=top_k)
+    timing["rank_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     if not ranked:
         raise HTTPException(status_code=404, detail="Nenhuma peça das fotos coube nesse buraco. Confira se o buraco está bem enquadrado.")
+    stage_started = time.perf_counter()
     candidates = []
     for i, c in enumerate(ranked):
         piece = pieces[c["index"]]
@@ -720,6 +744,7 @@ def process_local_search(tables, hole_bytes, seed, piece_mm, top_k):
             # A peça desenhada dentro da foto do buraco, no giro certo: dá para conferir com os olhos
             "fit_base64": cv2_to_base64_jpeg(local_search.render_fit(hole, piece, c["rotation"], c["offset"]), quality=82),
         })
+    timing["serialize_candidates_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     return {
         "candidates": candidates,
         "confident": ranked[0]["score"] >= local_search_confident(),
@@ -727,6 +752,7 @@ def process_local_search(tables, hole_bytes, seed, piece_mm, top_k):
         "hole_preview_base64": cv2_to_base64_jpeg(local_search.draw_hole(hole), quality=80),
         "pieces_detected": len(pieces),
         "photos": photos_summary(photos),
+        "timing": timing,
     }
 
 
@@ -780,18 +806,32 @@ async def find_cell(
 
 def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
                       hole_bytes=None, scan_map=None, piece_mm=None, pairs=None):
+    timing = {}
+    stage_started = time.perf_counter()
     box = img_bytes_to_cv2(box_bytes)
+    timing["decode_box_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
+    stage_started = time.perf_counter()
     photos, pieces = segment_tables(tables, piece_mm, need_image=annotate)
+    timing["segment_tables_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
+    stage_started = time.perf_counter()
     hole = None
     if hole_bytes:
         hole = grid_engine.hole_shapes(img_bytes_to_cv2(hole_bytes), 3, 3, 0, 1, 1,
                                        flats=grid_engine.expected_flats(cols, rows, col, row))
+    timing["hole_shape_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
+    stage_started = time.perf_counter()
     color_tf = grid_engine.color_normalizer(pieces, box, cols, rows, scan_map)
     color_tf, calib_used = grid_engine.calibrated_normalizer(color_tf, box, cols, rows, pairs)
+    timing["normalize_color_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
+    stage_started = time.perf_counter()
     patch = grid_engine.cell_patch(box, cols, rows, col, row)
+    timing["build_patch_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
+    stage_started = time.perf_counter()
     ranked = grid_engine.match_cell(patch, pieces, top_k=top_k, hole=hole, color_tf=color_tf)
+    timing["rank_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     if not ranked:
         raise HTTPException(status_code=404, detail="Não foi possível comparar as peças das fotos.")
+    stage_started = time.perf_counter()
     confident = grid_engine.is_confident(ranked)
     candidates = []
     for i, c in enumerate(ranked):
@@ -809,6 +849,7 @@ def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
             "thumb_base64": piece_thumb(c["piece"]),
             "sig": grid_engine.piece_signature(c["piece"]),
         })
+    timing["serialize_candidates_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     best_photo = ranked[0]["piece"]["photo"]
     result = {
         "pieces_detected": len(pieces),
@@ -816,12 +857,14 @@ def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
         # Tamanho da foto da melhor candidata (o scanner ao vivo usa para desenhar sobre o vídeo)
         "frame_size": list(photos[best_photo].original_size),
         "photos": photos_summary(photos),
-        "calibration": {"pairs": calib_used},
+        "calibration": {"pairs": calib_used, "color_normalizer_used": color_tf is not None},
         "candidates": candidates,
         # Formato do buraco usado no filtro (lado → "tab"/"blank"/"flat"/None), ou None
         "hole": hole,
+        "timing": timing,
     }
     if annotate:
+        stage_started = time.perf_counter()
         # Uma imagem por foto que tem candidatas (folha endireitada, quando há folha), numeradas
         # pela posição na lista geral
         images = []
@@ -835,4 +878,5 @@ def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
         result["annotated_table_base64"] = next(im["image_base64"] for im in images if im["photo"] == best_photo)
         x, y, w, h = ranked[0]["piece"]["bbox"]
         result["piece_crop_base64"] = cv2_to_base64_jpeg(photos[best_photo].image[y:y + h, x:x + w])
+        timing["annotate_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     return result
