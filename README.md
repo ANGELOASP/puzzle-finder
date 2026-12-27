@@ -29,7 +29,7 @@ The Render service's public URL is used by the frontend build as `PUZZLEFINDER_A
 
 ## Vercel
 
-Import this repository and use the repository root as the project root. Vercel reads `vercel.json` and builds the static site into `frontend/dist`.
+Import this repository and set the project **Root Directory** to `frontend` (keep "Include files outside the root directory" on). Vercel reads `vercel.json` and builds the static site into `frontend/dist`.
 
 Configure these environment variables for Production and Preview:
 

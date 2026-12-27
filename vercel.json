@@ -2,6 +2,6 @@
   "version": 2,
   "framework": null,
   "buildCommand": "npm run build:frontend",
-  "outputDirectory": "frontend/dist",
+  "outputDirectory": "dist",
   "installCommand": "npm install --ignore-scripts --no-audit --no-fund"
 }
