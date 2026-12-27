@@ -107,7 +107,13 @@ const Grid = (() => {
    * "Endireita" a área marcada: devolve um canvas com exatamente cols × rows células
    * (mais `margin` células de borda em volta, usadas para aprender a cor da mesa).
    */
-  function rectify(source, corners, { cols, rows, cellW, cellH, margin = 0 }) {
+  // Cantos novos dados em frações da arte já endireitada → cantos na foto
+  function refineCorners(corners, inner) {
+    const H = homography(UNIT, corners);
+    return inner.map(([u, v]) => apply(H, u, v).map((n) => Number(n.toFixed(5))));
+  }
+
+  function rectify(source, corners, { cols, rows, cellW, cellH, margin = 0, clamp = false }) {
     const W = Math.round((cols + 2 * margin) * cellW);
     const Hh = Math.round((rows + 2 * margin) * cellH);
     const sw = source.width, sh = source.height;
@@ -126,8 +132,12 @@ const Grid = (() => {
       for (let x = 0; x < W; x++) {
         const u = ((x + 0.5) / W) * (1 + 2 * mu) - mu;
         const w = h6 * u + h7 * v + h8;
-        const sx = (h0 * u + h1 * v + h2) / w - 0.5;
-        const sy = (h3 * u + h4 * v + h5) / w - 0.5;
+        let sx = (h0 * u + h1 * v + h2) / w - 0.5;
+        let sy = (h3 * u + h4 * v + h5) / w - 0.5;
+        if (clamp) { // a grade real pode passar um pouco da foto: repete a beirada
+          sx = Math.min(sw - 1.01, Math.max(0, sx));
+          sy = Math.min(sh - 1.01, Math.max(0, sy));
+        }
         const o = (y * W + x) * 4;
         if (sx < 0 || sy < 0 || sx >= sw - 1 || sy >= sh - 1) {
           dst[o + 3] = 255; // fora da foto: preto
@@ -203,9 +213,11 @@ const Grid = (() => {
   }
 
   const toScreen = ([x, y]) => [ed.view.ox + x * ed.img.width * ed.view.s, ed.view.oy + y * ed.img.height * ed.view.s];
+  // A foto da caixa costuma cortar a beirada da arte: o canto real pode ficar um pouco fora dela
+  const OUTSIDE = 0.06;
   const toNorm = (sx, sy) => [
-    Math.min(1, Math.max(0, (sx - ed.view.ox) / (ed.img.width * ed.view.s))),
-    Math.min(1, Math.max(0, (sy - ed.view.oy) / (ed.img.height * ed.view.s))),
+    Math.min(1 + OUTSIDE, Math.max(-OUTSIDE, (sx - ed.view.ox) / (ed.img.width * ed.view.s))),
+    Math.min(1 + OUTSIDE, Math.max(-OUTSIDE, (sy - ed.view.oy) / (ed.img.height * ed.view.s))),
   ];
 
   function draw() {
@@ -371,5 +383,5 @@ const Grid = (() => {
     });
   }
 
-  return { homography, apply, loadBitmap, canvasToBlob, nativeCell, cellAspect, rectify, windowCorners, renderMap, cellNumber, cellFromNumber, editCorners };
+  return { homography, apply, loadBitmap, canvasToBlob, nativeCell, cellAspect, rectify, refineCorners, windowCorners, renderMap, cellNumber, cellFromNumber, editCorners };
 })();

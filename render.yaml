@@ -8,4 +8,12 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: REQUIRE_AUTH
+        value: "true"
+      - key: PIECE_BANK
+        value: "true"
     plan: free

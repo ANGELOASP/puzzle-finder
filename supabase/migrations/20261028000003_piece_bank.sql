@@ -1,6 +1,5 @@
 -- PuzzleFinder: banco de peças. Guarda as peças já separadas de cada foto (recortes e silhuetas, ~1 MB por foto) para o
--- servidor não separar de novo depois de reiniciar. Cole no SQL Editor e clique em Run. Pode rodar mais de uma vez.
--- Requer supabase/colaboracao.sql (função is_member).
+-- servidor não separar de novo depois de reiniciar. Requer a migration de colaboração (função is_member).
 insert into storage.buckets (id, name, public, file_size_limit)
 values ('piece-banks', 'piece-banks', false, 20971520)
 on conflict (id) do update set public = false, file_size_limit = 20971520;

@@ -1,6 +1,8 @@
 -- PuzzleFinder: vários logins no mesmo quebra-cabeça, convite por link e fotos sincronizadas entre aparelhos.
--- Cole tudo no SQL Editor do projeto e clique em Run. Pode rodar mais de uma vez. Não apaga nem altera dados existentes.
-begin;
+-- Migration de colaboração; depende do schema inicial.
+
+create schema if not exists extensions;
+create extension if not exists pgcrypto with schema extensions;
 
 -- 1. Participantes e convites
 create table if not exists public.puzzle_members (
@@ -11,7 +13,7 @@ create table if not exists public.puzzle_members (
   primary key (puzzle_id, user_id)
 );
 create table if not exists public.puzzle_invites (
-  token text primary key default encode(gen_random_bytes(16), 'hex'),
+  token text primary key default encode(extensions.gen_random_bytes(16), 'hex'),
   puzzle_id uuid not null references public.puzzles(id) on delete cascade,
   created_by uuid not null default auth.uid() references auth.users(id) on delete cascade,
   created_at timestamp with time zone default now(),
@@ -113,5 +115,3 @@ drop policy if exists "Membros usam puzzle-photos" on storage.objects;
 create policy "Membros usam puzzle-photos" on storage.objects for all to authenticated
   using (bucket_id = 'puzzle-photos' and case when (storage.foldername(name))[1] ~ '^[0-9a-f-]{36}$' then public.is_member(((storage.foldername(name))[1])::uuid) else false end)
   with check (bucket_id = 'puzzle-photos' and case when (storage.foldername(name))[1] ~ '^[0-9a-f-]{36}$' then public.is_member(((storage.foldername(name))[1])::uuid) else false end);
-
-commit;

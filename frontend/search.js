@@ -78,6 +78,8 @@ const Search = (() => {
     else form.append('box_file', grid.artBlob, 'art.jpg');
   }
 
+  let gridFix = null; // correção da grade que veio na busca em andamento
+
   /**
    * Envia as fotos em lotes, um depois do outro.
    * `parts`: acumulador [{ photos, data }]. Ele é preenchido lote a lote, então depois de uma falha (ou de uma
@@ -85,20 +87,52 @@ const Search = (() => {
    * `data === null`: lote sem nenhuma peça aproveitável (o servidor respondeu 404).
    * `stopWhen(parts)`: devolve true para parar antes do fim; o resultado traz as fotos que sobraram em `remaining`.
    */
-  async function run(path, photos, buildForm, { parts = [], timeoutMs = 120000, errorText, onBatch, onPart, stopWhen } = {}) {
+  async function run(...args) {
+    gridFix = null;
+    try {
+      return await runBatches(...args);
+    } finally {
+      // Só depois do último lote: todos usam a mesma arte. Sem esperar: o resultado já veio na grade certa
+      if (gridFix) applyGridFix(gridFix).catch((err) => console.warn('Ajuste da grade falhou', err));
+    }
+  }
+
+  async function runBatches(path, photos, buildForm, { parts = [], timeoutMs = 120000, errorText, onBatch, onPart, stopWhen } = {}) {
+    if (!parts.searchMetrics) {
+      // Preserva o mesmo grupo quando o usuário continua um resultado parcial.
+      parts.searchMetrics = {
+        searchId: newId(),
+        requestCount: 0,
+        batchCount: 0,
+        requestMs: 0,
+        serverTimingMs: {},
+        batchDiagnostics: [],
+      };
+    }
+    const metrics = parts.searchMetrics;
+    const puzzleId = currentPuzzle && currentPuzzle.id;
+    const artBlob = grid.artBlob;
     const done = new Set(parts.flatMap((p) => p.photos));
     const todo = photos.filter((p) => !done.has(p));
     let skipped = 0, lastError = null;
     for (let start = 0; start < todo.length; start += PHOTOS_PER_REQUEST) {
       const chunk = todo.slice(start, start + PHOTOS_PER_REQUEST);
       if (onBatch) onBatch({ from: done.size + start, to: done.size + start + chunk.length, total: photos.length });
+      metrics.batchCount++;
+      const batchStarted = performance.now();
       const send = async () => {
         const rid = newId();
         const stop = watchQueue(rid);
         try {
-          return await fetchWithRetry(`${getApiUrl()}${path}`, {
-            method: 'POST', headers: { ...(await authHeaders()), 'X-Request-Id': rid, ...(currentPuzzle ? { 'X-Puzzle-Id': currentPuzzle.id } : {}) }, body: await buildForm(chunk),
+          const response = await fetchWithRetry(`${getApiUrl()}${path}`, {
+            method: 'POST', headers: {
+              ...(await authHeaders()),
+              'X-Request-Id': rid,
+              ...(currentPuzzle ? { 'X-Puzzle-Id': currentPuzzle.id } : {}),
+            }, body: await buildForm(chunk),
           }, timeoutMs);
+          metrics.requestCount++;
+          return response;
         } finally { stop(); }
       };
       let res = await send();
@@ -115,23 +149,37 @@ const Search = (() => {
         chunk.forEach((p) => { if (!p.key || missing.includes(p.key)) p.key = null; });
         res = await send();
       }
+      metrics.requestMs += performance.now() - batchStarted;
       if (res.status === 404) {
         skipped += chunk.length;
         lastError = new Error(await apiErrorMessage(res, errorText));
-        parts.push({ photos: chunk, data: null });
+        parts.push({ photos: chunk, data: null, requestMs: performance.now() - batchStarted });
         if (onPart) onPart(parts);
         continue;
       }
       if (!res.ok) throw new Error(await apiErrorMessage(res, errorText));
       const data = await res.json();
-      if (data.box_key) grid.artKey = data.box_key;
+      for (const [name, value] of Object.entries(data.timing || {})) {
+        if (typeof value === 'number' && Number.isFinite(value)) {
+          metrics.serverTimingMs[name] = (metrics.serverTimingMs[name] || 0) + value;
+        }
+      }
+      metrics.batchDiagnostics.push({
+        batch: metrics.batchCount,
+        photo_count: chunk.length,
+        pieces_detected: Number(data.pieces_detected) || 0,
+        color_normalizer_used: data.calibration && data.calibration.color_normalizer_used,
+        calibration_pairs: data.calibration && Number(data.calibration.pairs) || 0,
+      });
+      if (data.box_key && grid.artBlob === artBlob) grid.artKey = data.box_key;
+      if (data.grid_fix) gridFix = { ...data.grid_fix, puzzleId, artBlob };
       chunk.forEach((p, i) => {
         const info = (data.photos || [])[i];
         if (!info) return;
         p.pieceCount = info.pieces;
         if (info.key) p.key = info.key; // da próxima vez o app manda só a chave
       });
-      parts.push({ photos: chunk, data });
+      parts.push({ photos: chunk, data, requestMs: performance.now() - batchStarted });
       if (onPart) onPart(parts);
       const rest = todo.slice(start + PHOTOS_PER_REQUEST);
       if (rest.length && stopWhen && stopWhen(parts)) return { parts, stopped: true, remaining: rest, skipped };
@@ -141,6 +189,21 @@ const Search = (() => {
       notify(`${skipped} ${skipped === 1 ? 'foto não teve' : 'fotos não tiveram'} peças aproveitáveis e ${skipped === 1 ? 'ficou' : 'ficaram'} de fora.`, 'info', 6000);
     }
     return { parts, stopped: false, remaining: [], skipped };
+  }
+
+  function searchMetrics(parts) {
+    const metrics = parts.searchMetrics;
+    if (!metrics) return null;
+    return {
+      search_id: metrics.searchId,
+      batch_count: metrics.batchCount,
+      request_count: metrics.requestCount,
+      request_ms: Math.round(metrics.requestMs),
+      batch_diagnostics: metrics.batchDiagnostics,
+      server_timing_ms: Object.fromEntries(
+        Object.entries(metrics.serverTimingMs).map(([name, value]) => [name, Math.round(value * 10) / 10]),
+      ),
+    };
   }
 
   // ---------- Juntar os lotes ----------
@@ -162,7 +225,7 @@ const Search = (() => {
   const localToGlobal = (part, local) => idxOf(part.photos[local] || part.photos[0]);
 
   // Buraco → peça: junta as candidatas de todos os lotes e refaz a confiança na lista geral
-  function mergeFindCell(parts) {
+  function mergeFindCell(parts, { complete = true, allowPartialConfidence = false } = {}) {
     const ok = okParts(parts);
     if (!ok.length) return null;
     const cands = [];
@@ -174,13 +237,16 @@ const Search = (() => {
     cands.sort((a, b) => b.score - a.score);
     const top = cands.slice(0, 5).map((c, i) => ({ ...c, rank: i + 1 }));
     // Mesmo critério do servidor (margem de 12 pontos sobre a 2ª), agora contra as candidatas de todos os lotes
-    const confident = Boolean(top[0] && top[0].batchConfident && (top.length < 2 || top[0].score - top[1].score >= 12));
+    const confident = Boolean((complete || allowPartialConfidence) && top[0] && top[0].batchConfident
+      && (top.length < 2 || top[0].score - top[1].score >= 12));
     return {
       ...ok[0].data,
       candidates: top,
       confident,
+      partial: !complete,
       pieces_detected: detected(parts),
       photos: photosSummary(parts),
+      search_metrics: { ...searchMetrics(parts), partial: !complete },
       annotated_tables: ok.flatMap((part) => (part.data.annotated_tables || []).map((x) => ({ ...x, photo: localToGlobal(part, x.photo) }))),
     };
   }
@@ -200,6 +266,7 @@ const Search = (() => {
       candidates: d.candidates ? d.candidates.map((c) => ({ ...c, photo: localToGlobal(best, c.photo) })) : undefined,
       pieces_detected: detected(parts),
       photos: photosSummary(parts),
+      search_metrics: searchMetrics(parts),
     };
   }
 
@@ -228,6 +295,7 @@ const Search = (() => {
       confident: top[0].score >= 90,
       pieces_detected: detected(parts),
       photos: photosSummary(parts),
+      search_metrics: searchMetrics(parts),
     };
   }
 
@@ -243,6 +311,7 @@ const Search = (() => {
       })),
       pieces_detected: detected(parts),
       photos: photosSummary(parts),
+      search_metrics: searchMetrics(parts),
     };
   }
 

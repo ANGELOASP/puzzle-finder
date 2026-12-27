@@ -1,0 +1,8 @@
+{
+  "name": "puzzlefinder",
+  "private": true,
+  "scripts": {
+    "build:frontend": "node scripts/build-frontend.cjs",
+    "analyze:search": "node scripts/analyze-search-events.cjs"
+  }
+}

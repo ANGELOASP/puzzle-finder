@@ -34,6 +34,7 @@ const Multi = (() => {
     if (it.status === 'run') return ['chip-maybe', 'Buscando…'];
     if (it.status === 'none') return ['chip-low', 'Nenhuma parecida'];
     if (it.status === 'err') return ['chip-low', 'Erro'];
+    if (it.data.partial) return ['chip-low', 'Resultado parcial'];
     return it.data.confident ? ['chip-sure', 'Muito provável'] : ['chip-maybe', 'Possível'];
   };
 
@@ -95,13 +96,21 @@ const Multi = (() => {
         try {
           const build = (chunk) => withCell(it, () => buildFindCellForm(chunk, { annotate: false }));
           const parts = [];
-          const stopWhen = (ps) => Boolean((Search.mergeFindCell(ps) || {}).confident);
-          const first = await Search.run('/api/find-cell', active, build, { parts, errorText: 'Não foi possível buscar esta peça.', stopWhen });
-          it.data = Search.mergeFindCell(parts);
+          const fastSearch = $('findSearchMode').value === 'fast';
+          const stopWhen = fastSearch
+            ? (ps) => Boolean((Search.mergeFindCell(ps, { complete: false, allowPartialConfidence: true }) || {}).confident)
+            : null;
+          const first = await Search.run('/api/find-cell', active, build, {
+            parts, errorText: 'Não foi possível buscar esta peça.', stopWhen,
+          });
+          it.data = Search.mergeFindCell(parts, { complete: first.remaining.length === 0 });
           it.remaining = first.remaining.length;
           it.more = first.remaining.length ? async () => {
             const r = await Search.run('/api/find-cell', active, build, { parts, errorText: 'Não foi possível buscar esta peça.' });
-            return { data: Search.mergeFindCell(parts), remaining: r.remaining.length };
+            return {
+              data: Search.mergeFindCell(parts, { complete: r.remaining.length === 0 }),
+              remaining: r.remaining.length,
+            };
           } : null;
           it.status = it.data && it.data.candidates && it.data.candidates.length ? 'done' : 'none';
         } catch (err) {

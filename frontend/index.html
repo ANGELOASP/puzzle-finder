@@ -522,7 +522,7 @@
         <details id="multiOpen" class="panel md:col-span-2">
           <summary class="cursor-pointer font-bold text-[15px] h-9 flex items-center">Busca múltipla · fila de buscas</summary>
           <div class="mt-2 flex flex-col gap-2">
-            <p class="text-xs text-slate-400 leading-snug">Junte várias peças e o app busca uma depois da outra. Você confere os resultados quando quiser.</p>
+            <p class="text-xs text-slate-400 leading-snug">Junte várias peças e o app busca uma depois da outra. O modo escolhido acima também vale para esta fila; resultados rápidos podem ser parciais.</p>
             <div class="flex flex-wrap gap-2 items-center">
               <button type="button" id="multiAddCurrent" class="btn-quiet !h-10">Adicionar a peça escolhida</button>
               <input id="multiNumbers" inputmode="numeric" placeholder="nºs: 547, 548, 1020" aria-label="Números das peças" class="w-44 h-10 bg-slate-950 ring-1 ring-inset ring-slate-700 focus:ring-2 focus:ring-emerald-400 focus:outline-none text-slate-100 text-sm px-3 rounded-xl">
@@ -682,6 +682,15 @@
               <span>Câmera ao vivo ou fotos das peças</span>
             </li>
           </ul>
+
+          <label id="findSearchModeRow" class="hidden flex flex-col gap-1 text-xs text-slate-400">
+            Modo de busca no mapa
+            <select id="findSearchMode" class="h-10 rounded-xl bg-slate-950 px-3 text-sm text-slate-100 ring-1 ring-inset ring-slate-700 focus:ring-2 focus:ring-emerald-400 focus:outline-none">
+              <option value="complete">Completa · comparar todas as fotos</option>
+              <option value="fast">Rápida · parar quando houver forte candidata</option>
+            </select>
+            <span>Em quebra-cabeças grandes, a busca completa pode demorar mais.</span>
+          </label>
 
           <button id="btnFind" disabled class="btn-primary w-full">
             <svg class="icon w-[18px] h-[18px]"><use href="#i-search"/></svg>
@@ -1234,6 +1243,7 @@
   </dialog>
 
   <script src="grid.js"></script>
+  <script src="config.js"></script>
   <script src="app.js"></script>
   <script src="search.js"></script>
   <script src="session.js"></script>

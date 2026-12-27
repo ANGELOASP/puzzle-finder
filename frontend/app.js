@@ -109,9 +109,10 @@ document.getElementById('btnCloseIosBanner').addEventListener('click', () => ios
 // ==========================================
 // 4. CONFIGURAÇÕES E STATUS DOS SERVIÇOS
 // ==========================================
-const DEFAULT_API_URL = 'https://puzzle-finder-api.onrender.com';
-const DEFAULT_SUPABASE_URL = 'https://gfjxcsvxhaojbtuixpjh.supabase.co';
-const DEFAULT_SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imdmanhjc3Z4aGFvamJ0dWl4cGpoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTEyMzU5NjYsImV4cCI6MjEwNjgxMTk2Nn0.gKx3hutXIkemUfVR_O7MFnibpUxY_tYslNSY1D1M4ds';
+const RUNTIME_CONFIG = window.PUZZLEFINDER_CONFIG || {};
+const DEFAULT_API_URL = RUNTIME_CONFIG.apiUrl || '';
+const DEFAULT_SUPABASE_URL = RUNTIME_CONFIG.supabaseUrl || '';
+const DEFAULT_SUPABASE_KEY = RUNTIME_CONFIG.supabaseAnonKey || '';
 
 const settingsDialog = document.getElementById('settingsDialog');
 const btnOpenSettings = document.getElementById('btnOpenSettings');
@@ -286,6 +287,13 @@ function initSupabase() {
   if (authSubscription) {
     authSubscription.unsubscribe();
     authSubscription = null;
+  }
+
+  if (!url || !key) {
+    supabaseClient = null;
+    setServiceStatus('db', 'error', 'Configuração pendente');
+    showAuthView('login', 'O projeto Supabase ainda não foi configurado. Abra Configurações para informar a URL e a anon key.');
+    return;
   }
 
   if (!window.supabase) {
@@ -1446,24 +1454,34 @@ btnFind.addEventListener('click', async () => {
       return;
     }
     const path = `/api/${byCell ? 'find-cell' : 'find-piece'}`;
+    const fastSearch = byCell && document.getElementById('findSearchMode').value === 'fast';
     const build = (chunk) => (byCell ? buildFindCellForm(chunk, { annotate: false }) : buildFindPieceForm(chunk.map(p => p.blob)));
     const progress = ({ from, to, total }) => {
       if (total <= PHOTOS_PER_REQUEST) return;
       loadingText.textContent = `Analisando as fotos ${from + 1}–${to} de ${total}…`;
-      loadingSubtext.textContent = `Para sozinho quando a peça for muito provável. ${Math.ceil(total / PHOTOS_PER_REQUEST)} lotes de até ${PHOTOS_PER_REQUEST} fotos.`;
+      loadingSubtext.textContent = fastSearch
+        ? `A busca rápida pode parar antes de comparar todas as fotos. ${Math.ceil(total / PHOTOS_PER_REQUEST)} lotes de até ${PHOTOS_PER_REQUEST} fotos.`
+        : `Comparando todas as fotos para montar o ranking completo. ${Math.ceil(total / PHOTOS_PER_REQUEST)} lotes de até ${PHOTOS_PER_REQUEST} fotos.`;
     };
     const errorText = 'Não foi possível encontrar a peça correspondente.';
     const parts = [];
-    // No mapa a tela de comparação não usa as fotos anotadas (resposta bem menor) e a busca para na 1ª "muito provável"
+    // O modo rápido pode parar cedo; o completo compara todos os lotes antes de avaliar o resultado.
     const first = await Search.run(path, active, build, {
       parts, errorText, onBatch: progress,
-      stopWhen: byCell ? (ps) => Boolean((Search.mergeFindCell(ps) || {}).confident) : null,
+      stopWhen: fastSearch
+        ? (ps) => Boolean((Search.mergeFindCell(ps, { complete: false, allowPartialConfidence: true }) || {}).confident)
+        : null,
     });
-    const data = byCell ? Search.mergeFindCell(parts) : Search.mergeFindPiece(parts);
+    const data = byCell
+      ? Search.mergeFindCell(parts, { complete: first.remaining.length === 0 })
+      : Search.mergeFindPiece(parts);
     // Depois de parar cedo: procura nas fotos que sobraram, a pedido (botão na tela de comparação)
     const more = first.remaining.length ? async () => {
       const r = await Search.run(path, active, build, { parts, errorText, onBatch: progress });
-      return { data: Search.mergeFindCell(parts), remaining: r.remaining.length };
+      return {
+        data: Search.mergeFindCell(parts, { complete: r.remaining.length === 0 }),
+        remaining: r.remaining.length,
+      };
     } : null;
     setServiceStatus('api', 'ok', 'Online');
     hide(apiNotice, 'flex');
@@ -1997,7 +2015,7 @@ async function buildArt() {
   // Não inventa detalhe: no máximo 48 px por célula (o motor compara a ~64 px)
   const cellW = Math.max(20, Math.min(48, Math.round(native.w)));
   const cellH = Math.max(12, Math.round(cellW * Grid.cellAspect(p, grid.boxBitmap, corners)));
-  grid.art = Grid.rectify(grid.boxBitmap, corners, { cols: p.cols, rows: p.rows, cellW, cellH });
+  grid.art = Grid.rectify(grid.boxBitmap, corners, { cols: p.cols, rows: p.rows, cellW, cellH, clamp: true });
   grid.artBlob = await Grid.canvasToBlob(grid.art, 0.92);
   grid.artKey = null;
   hide(gridSetup);
@@ -2138,7 +2156,22 @@ async function editBoxCorners() {
     rows: p.rows,
   });
   if (!res) return;
-  const corners = res.corners.map(([x, y]) => [Number(x.toFixed(5)), Number(y.toFixed(5))]);
+  await saveBoxCorners(res.corners.map(([x, y]) => [Number(x.toFixed(5)), Number(y.toFixed(5))]));
+}
+
+// O servidor mediu a grade pelas próprias peças e ela não bate com os cantos marcados: usa a medida daqui em diante
+async function applyGridFix(fix) {
+  const p = currentPuzzle;
+  if (!p || !fix || fix.puzzleId !== p.id || fix.artBlob !== grid.artBlob || !Array.isArray(p.box_corners)) return;
+  await saveBoxCorners(Grid.refineCorners(p.box_corners, fix.corners));
+  if (currentPuzzle !== p) return;
+  notify(fix.sure
+    ? 'Grade da arte ajustada pelas suas peças.'
+    : 'Grade da arte ajustada pelas suas peças. Confira no mapa se a 1ª coluna e a 1ª linha estão certas.', 'success', 8000);
+}
+
+async function saveBoxCorners(corners) {
+  const p = currentPuzzle;
   try {
     const { error } = await supabaseClient.from('puzzles').update({ box_corners: corners }).eq('id', p.id);
     if (error) throw error;
