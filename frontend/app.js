@@ -2015,7 +2015,7 @@ async function buildArt() {
   // Não inventa detalhe: no máximo 48 px por célula (o motor compara a ~64 px)
   const cellW = Math.max(20, Math.min(48, Math.round(native.w)));
   const cellH = Math.max(12, Math.round(cellW * Grid.cellAspect(p, grid.boxBitmap, corners)));
-  grid.art = Grid.rectify(grid.boxBitmap, corners, { cols: p.cols, rows: p.rows, cellW, cellH });
+  grid.art = Grid.rectify(grid.boxBitmap, corners, { cols: p.cols, rows: p.rows, cellW, cellH, clamp: true });
   grid.artBlob = await Grid.canvasToBlob(grid.art, 0.92);
   grid.artKey = null;
   hide(gridSetup);
@@ -2156,7 +2156,22 @@ async function editBoxCorners() {
     rows: p.rows,
   });
   if (!res) return;
-  const corners = res.corners.map(([x, y]) => [Number(x.toFixed(5)), Number(y.toFixed(5))]);
+  await saveBoxCorners(res.corners.map(([x, y]) => [Number(x.toFixed(5)), Number(y.toFixed(5))]));
+}
+
+// O servidor mediu a grade pelas próprias peças e ela não bate com os cantos marcados: usa a medida daqui em diante
+async function applyGridFix(fix) {
+  const p = currentPuzzle;
+  if (!p || !fix || fix.puzzleId !== p.id || fix.artBlob !== grid.artBlob || !Array.isArray(p.box_corners)) return;
+  await saveBoxCorners(Grid.refineCorners(p.box_corners, fix.corners));
+  if (currentPuzzle !== p) return;
+  notify(fix.sure
+    ? 'Grade da arte ajustada pelas suas peças.'
+    : 'Grade da arte ajustada pelas suas peças. Confira no mapa se a 1ª coluna e a 1ª linha estão certas.', 'success', 8000);
+}
+
+async function saveBoxCorners(corners) {
+  const p = currentPuzzle;
   try {
     const { error } = await supabaseClient.from('puzzles').update({ box_corners: corners }).eq('id', p.id);
     if (error) throw error;

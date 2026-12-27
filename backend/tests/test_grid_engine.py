@@ -1,0 +1,126 @@
+"""Busca peça ↔ célula em um quebra-cabeça pequeno desenhado aqui mesmo, com luz diferente da arte."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import cv2
+import numpy as np
+
+import grid_engine
+
+COLS, ROWS, SIDE, PAD = 6, 5, 60, 20
+
+
+def puzzle(smooth=False):
+    """(arte, peças, célula de cada peça, giro que a põe no lugar). `smooth`: só um degradê, sem desenho nenhum."""
+    rng = np.random.default_rng(3)
+    if smooth:
+        y, x = np.mgrid[0:ROWS * SIDE, 0:COLS * SIDE].astype(np.float32)
+        art = np.dstack([110 + x * 0.3, 90 + y * 0.35, 200 - x * 0.2 - y * 0.1])
+    else:
+        art = cv2.resize(rng.integers(30, 220, (ROWS * 2, COLS * 2, 3)).astype(np.float32), (COLS * SIDE, ROWS * SIDE),
+                         interpolation=cv2.INTER_CUBIC)
+    art = np.clip(art, 0, 255).astype(np.uint8)
+    pieces, cells, turns = [], [], []
+    for r in range(ROWS):
+        for c in range(COLS):
+            img = np.full((SIDE + 2 * PAD, SIDE + 2 * PAD, 3), 235, np.uint8)
+            mask = np.zeros(img.shape[:2], np.uint8)
+            img[PAD:-PAD, PAD:-PAD] = np.clip(art[r * SIDE:(r + 1) * SIDE, c * SIDE:(c + 1) * SIDE] * [0.8, 0.9, 0.95], 0, 255)
+            mask[PAD:-PAD, PAD:-PAD] = 255
+            k = int(rng.integers(4))
+            img, mask = np.rot90(img, k).copy(), np.rot90(mask, k).copy()  # anti-horário: girar k × 90° no horário desfaz
+            pieces.append({"crop": img, "mask": mask, "upright": img, "upright_mask": mask, "photo": 0,
+                           "bbox": (0, 0, 1, 1), "centroid": (c * 100, r * 100)})
+            cells.append((c, r))
+            turns.append(k * 90)
+    return art, pieces, cells, turns
+
+
+def ignore_borders(monkeypatch):
+    # As peças do teste são quadrados sem abas: todos os lados parecem retos
+    monkeypatch.setattr(grid_engine, "piece_flats", lambda mask: frozenset())
+    monkeypatch.setattr(grid_engine, "expected_flats", lambda *a: frozenset())
+
+
+def test_finds_piece_and_rotation(monkeypatch):
+    ignore_borders(monkeypatch)
+    art, pieces, cells, turns = puzzle()
+    tf = grid_engine.color_normalizer(pieces, art, COLS, ROWS)
+    for i in range(0, len(cells), 4):
+        ranked = grid_engine.match_cell(art, COLS, ROWS, *cells[i], pieces, color_tf=tf)
+        assert ranked[0]["piece"] is pieces[i]
+        assert ranked[0]["rotation"] == turns[i]
+
+
+def test_smooth_art_is_told_apart_by_color(monkeypatch):
+    """Céu/fundo: sem desenho, a busca antiga não distinguia as peças (e podia dar nota infinita)."""
+    ignore_borders(monkeypatch)
+    art, pieces, cells, _ = puzzle(smooth=True)
+    tf = grid_engine.color_normalizer(pieces, art, COLS, ROWS)
+    located = grid_engine.locate_pieces(art, COLS, ROWS, pieces, color_tf=tf)
+    hits = sum((found[0]["col"], found[0]["row"]) == cell for found, cell in zip(located, cells))
+    assert hits >= 0.8 * len(cells)
+
+
+def test_scores_are_finite_and_missing_map_limits_cells():
+    art, pieces, cells, _ = puzzle()
+    flat = np.full_like(art, 120)
+    ranked = grid_engine.match_cell(flat, COLS, ROWS, 2, 2, pieces[:3], top_k=10)
+    assert len(ranked) == 3 and all(0 <= r["score"] <= 1 for r in ranked)
+    scan = "".join("0" if c == 1 else "1" for r in range(ROWS) for c in range(COLS))
+    for found in grid_engine.locate_pieces(art, COLS, ROWS, pieces[:5], scan_map=scan):
+        assert all(f["col"] == 1 for f in found)
+
+
+def test_piece_without_silhouette_is_skipped():
+    art, pieces, _, _ = puzzle()
+    broken = {**pieces[0], "upright": None, "upright_mask": None}
+    assert grid_engine.match_cell(art, COLS, ROWS, 0, 0, [broken]) == []
+    assert grid_engine.locate_pieces(art, COLS, ROWS, [broken, pieces[1]])[0] is None
+
+
+def big_puzzle():
+    """Quebra-cabeça de 16 × 12 com desenho em toda parte (o bastante para medir a grade)."""
+    rng = np.random.default_rng(5)
+    cols, rows, side = 16, 12, 48
+    art = cv2.resize(rng.integers(20, 235, (rows * 3, cols * 3, 3)).astype(np.float32), (cols * side, rows * side),
+                     interpolation=cv2.INTER_CUBIC)
+    art = np.clip(art, 0, 255).astype(np.uint8)
+    pieces, cells = [], []
+    for r in range(1, rows - 1, 2):
+        for c in range(1, cols - 1):
+            img = np.full((side + 2 * PAD, side + 2 * PAD, 3), 235, np.uint8)
+            mask = np.zeros(img.shape[:2], np.uint8)
+            img[PAD:-PAD, PAD:-PAD] = art[r * side:(r + 1) * side, c * side:(c + 1) * side]
+            mask[PAD:-PAD, PAD:-PAD] = 255
+            pieces.append({"crop": img, "mask": mask, "upright": img, "upright_mask": mask, "photo": 0,
+                           "bbox": (0, 0, 1, 1), "centroid": (c * 100, r * 100)})
+            cells.append((c, r))
+    return art, cols, rows, pieces, cells
+
+
+def test_grid_is_measured_from_the_pieces(monkeypatch):
+    """A foto da caixa corta a beirada da arte: a grade marcada nos cantos da foto não é a das peças."""
+    ignore_borders(monkeypatch)
+    art, cols, rows, pieces, cells = big_puzzle()
+    h, w = art.shape[:2]
+    photo = cv2.resize(art[int(h * 0.02):int(h * 0.96), int(w * 0.03):int(w * 0.97)], (w, h))
+    grid = grid_engine.align_grid(photo, cols, rows, pieces)
+    assert grid and grid["moved"]
+    want = [((x - 0.03) / 0.94, (y - 0.02) / 0.94) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))]
+    assert np.abs((np.array(grid["corners"]) - want) * (cols, rows)).max() < 0.3
+    fixed = grid_engine.warp_grid(photo, grid["corners"])
+    found = grid_engine.locate_pieces(fixed, cols, rows, pieces)
+    assert sum((f[0]["col"], f[0]["row"]) == cell for f, cell in zip(found, cells)) >= 0.95 * len(cells)
+
+
+def test_right_grid_is_kept_and_wrong_art_measures_nothing(monkeypatch):
+    ignore_borders(monkeypatch)
+    art, cols, rows, pieces, _ = big_puzzle()
+    grid = grid_engine.align_grid(art, cols, rows, pieces)
+    assert grid and not grid["moved"]
+    other = np.random.default_rng(9).integers(20, 235, (rows * 3, cols * 3, 3)).astype(np.float32)
+    other = np.clip(cv2.resize(other, (art.shape[1], art.shape[0]), interpolation=cv2.INTER_CUBIC), 0, 255).astype(np.uint8)
+    assert grid_engine.align_grid(other, cols, rows, pieces) is None

@@ -1,5 +1,6 @@
 import base64, contextvars, gc, hashlib, json, os, threading, time, urllib.error, urllib.request
 import cv2, numpy as np
+from collections import OrderedDict
 from typing import List, Optional
 from fastapi import Depends, FastAPI, UploadFile, File, Form, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
@@ -368,6 +369,30 @@ def parse_calib(calib, cols, rows):
     return out
 
 
+# Grade já medida de cada arte (ver grid_engine.align_grid): os lotes da mesma busca usam a mesma, sem medir de novo
+ALIGN_TRIES = 4
+_grids = OrderedDict()
+
+
+def aligned_art(box, art_key, cols, rows, pieces, pairs):
+    """
+    (arte na grade real, correção para o app ou None). Os cantos que o usuário marcou raramente batem com as peças; o app
+    recebe os cantos corrigidos e passa a usá-los no mapa e nos recortes também.
+    """
+    key = (art_key, cols, rows, bool(pairs))
+    known = _grids.get(key)
+    if known is None or known["grid"] is None and known["tries"] < ALIGN_TRIES:
+        known = {"grid": grid_engine.align_grid(box, cols, rows, pieces, pairs), "tries": (known or {}).get("tries", 0) + 1}
+        if art_key:
+            _grids[key] = known
+            while len(_grids) > 16:
+                _grids.popitem(last=False)
+    grid = known["grid"]
+    if not grid or not grid["moved"]:
+        return box, None
+    return grid_engine.warp_grid(box, grid["corners"]), {"corners": grid["corners"], "sure": grid["sure"]}
+
+
 def piece_thumb(piece):
     """Miniatura JPEG (base64) da peça endireitada, com o fundo da foto em volta."""
     img = piece["upright"] if piece.get("upright") is not None else piece["crop"]
@@ -548,13 +573,14 @@ async def locate_pieces(
         piece_mm = None
     pairs = parse_calib(calib, cols, rows)
     result = await run_in_threadpool(heavy(process_locate_pieces), tables, box_bytes, cols, rows, scan_map, piece_mm,
-                                     max(1, min(10, top_k)), pairs)
+                                     max(1, min(10, top_k)), pairs, art_key)
     result["box_key"] = art_key
     return result
 
-def process_locate_pieces(tables, box_bytes, cols, rows, scan_map, piece_mm, top_k, pairs=None):
+def process_locate_pieces(tables, box_bytes, cols, rows, scan_map, piece_mm, top_k, pairs=None, art_key=None):
     box = img_bytes_to_cv2(box_bytes)
     photos, pieces = segment_tables(tables, piece_mm)
+    box, grid_fix = aligned_art(box, art_key, cols, rows, pieces, pairs)
     color_tf = grid_engine.color_normalizer(pieces, box, cols, rows, scan_map)
     color_tf, calib_used = grid_engine.calibrated_normalizer(color_tf, box, cols, rows, pairs)
     located = grid_engine.locate_pieces(box, cols, rows, pieces, scan_map, color_tf, top_k=top_k)
@@ -586,6 +612,7 @@ def process_locate_pieces(tables, box_bytes, cols, rows, scan_map, piece_mm, top
         })
     return {
         "pieces": out,
+        "grid_fix": grid_fix,
         "pieces_detected": len(pieces),
         "calibration": {"pairs": calib_used, "color_normalizer_used": color_tf is not None},
         "photos": photos_summary(photos),
@@ -800,12 +827,12 @@ async def find_cell(
         piece_mm = None
     pairs = parse_calib(calib, cols, rows)
     result = await run_in_threadpool(heavy(process_find_cell), tables, box_bytes, cols, rows, col, row,
-                                     max(1, min(10, top_k)), annotate, hole_bytes, scan_map, piece_mm, pairs)
+                                     max(1, min(10, top_k)), annotate, hole_bytes, scan_map, piece_mm, pairs, art_key)
     result["box_key"] = art_key
     return result
 
 def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
-                      hole_bytes=None, scan_map=None, piece_mm=None, pairs=None):
+                      hole_bytes=None, scan_map=None, piece_mm=None, pairs=None, art_key=None):
     timing = {}
     stage_started = time.perf_counter()
     box = img_bytes_to_cv2(box_bytes)
@@ -820,14 +847,15 @@ def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
                                        flats=grid_engine.expected_flats(cols, rows, col, row))
     timing["hole_shape_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     stage_started = time.perf_counter()
+    box, grid_fix = aligned_art(box, art_key, cols, rows, pieces, pairs)
+    timing["align_grid_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
+    stage_started = time.perf_counter()
     color_tf = grid_engine.color_normalizer(pieces, box, cols, rows, scan_map)
     color_tf, calib_used = grid_engine.calibrated_normalizer(color_tf, box, cols, rows, pairs)
     timing["normalize_color_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     stage_started = time.perf_counter()
-    patch = grid_engine.cell_patch(box, cols, rows, col, row)
-    timing["build_patch_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
-    stage_started = time.perf_counter()
-    ranked = grid_engine.match_cell(patch, pieces, top_k=top_k, hole=hole, color_tf=color_tf)
+    ranked = grid_engine.match_cell(box, cols, rows, col, row, pieces, top_k=top_k, hole=hole, color_tf=color_tf,
+                                    scan_map=scan_map)
     timing["rank_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     if not ranked:
         raise HTTPException(status_code=404, detail="Não foi possível comparar as peças das fotos.")
@@ -859,6 +887,8 @@ def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
         "photos": photos_summary(photos),
         "calibration": {"pairs": calib_used, "color_normalizer_used": color_tf is not None},
         "candidates": candidates,
+        # Cantos da grade real (frações da arte enviada), quando os marcados não batem com as peças
+        "grid_fix": grid_fix,
         # Formato do buraco usado no filtro (lado → "tab"/"blank"/"flat"/None), ou None
         "hole": hole,
         "timing": timing,

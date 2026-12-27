@@ -78,6 +78,8 @@ const Search = (() => {
     else form.append('box_file', grid.artBlob, 'art.jpg');
   }
 
+  let gridFix = null; // correção da grade que veio na busca em andamento
+
   /**
    * Envia as fotos em lotes, um depois do outro.
    * `parts`: acumulador [{ photos, data }]. Ele é preenchido lote a lote, então depois de uma falha (ou de uma
@@ -85,7 +87,17 @@ const Search = (() => {
    * `data === null`: lote sem nenhuma peça aproveitável (o servidor respondeu 404).
    * `stopWhen(parts)`: devolve true para parar antes do fim; o resultado traz as fotos que sobraram em `remaining`.
    */
-  async function run(path, photos, buildForm, { parts = [], timeoutMs = 120000, errorText, onBatch, onPart, stopWhen } = {}) {
+  async function run(...args) {
+    gridFix = null;
+    try {
+      return await runBatches(...args);
+    } finally {
+      // Só depois do último lote: todos usam a mesma arte. Sem esperar: o resultado já veio na grade certa
+      if (gridFix) applyGridFix(gridFix).catch((err) => console.warn('Ajuste da grade falhou', err));
+    }
+  }
+
+  async function runBatches(path, photos, buildForm, { parts = [], timeoutMs = 120000, errorText, onBatch, onPart, stopWhen } = {}) {
     if (!parts.searchMetrics) {
       // Preserva o mesmo grupo quando o usuário continua um resultado parcial.
       parts.searchMetrics = {
@@ -98,6 +110,8 @@ const Search = (() => {
       };
     }
     const metrics = parts.searchMetrics;
+    const puzzleId = currentPuzzle && currentPuzzle.id;
+    const artBlob = grid.artBlob;
     const done = new Set(parts.flatMap((p) => p.photos));
     const todo = photos.filter((p) => !done.has(p));
     let skipped = 0, lastError = null;
@@ -157,7 +171,8 @@ const Search = (() => {
         color_normalizer_used: data.calibration && data.calibration.color_normalizer_used,
         calibration_pairs: data.calibration && Number(data.calibration.pairs) || 0,
       });
-      if (data.box_key) grid.artKey = data.box_key;
+      if (data.box_key && grid.artBlob === artBlob) grid.artKey = data.box_key;
+      if (data.grid_fix) gridFix = { ...data.grid_fix, puzzleId, artBlob };
       chunk.forEach((p, i) => {
         const info = (data.photos || [])[i];
         if (!info) return;

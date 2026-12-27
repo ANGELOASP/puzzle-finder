@@ -11,8 +11,6 @@ import base64
 import cv2
 import numpy as np
 
-from puzzle_engine import ROTATIONS, _rotate
-
 # Tamanho (px) da célula usado no escaneamento: pequeno basta e deixa 2000 células rápidas
 SCAN_CELL = 24
 # Margem da célula ignorada no escaneamento (abas/encaixes das vizinhas)
@@ -33,22 +31,10 @@ COLOR_WEIGHT = 2.0
 NCC_WEIGHT = 4.0
 NCC_NEUTRAL = 0.45
 
-# Tamanho (px) da célula na busca da peça. 38 em vez de 64: a comparação por template (matchTemplate) era 86% do tempo
-# e 2,5× mais rápida a 38 px. Com gabarito (40 buscas sintéticas) deu o mesmo resultado (38 de 40 em 1º, 32 certos com
-# confiança e 0 errados); nas fotos reais o 1º lugar de antes continua entre os 3 primeiros em 25 de 25 buscas
-MATCH_CELL = 38
-# Lado do corpo da peça ≈ k × raio do maior círculo inscrito na máscara (sem/ com encaixes fundos)
-BODY_FROM_RADIUS = (2.0, 2.3, 2.6, 3.0)
-# Com a escala da folha A4, o corpo é conhecido: testa só ±8% (corte e impressão variam um pouco)
-KNOWN_BODY_STEPS = (0.92, 1.0, 1.08)
-# O centro do corpo pode estar até esta fração de célula longe do centro da célula
-MATCH_REACH = 0.3
-MIN_TEXTURE_STD = 8.0
-
-# Confiança da busca por célula ("achei" em verde). Calibrada no bench sintético com a peça PRESENTE
-# e AUSENTE da foto (no uso real a foto tem só parte das peças): nota 0,70 e margem 0,12 sobre a 2ª
-# deram 0 erros com confiança e 2/60 falsos "achei" com a peça ausente (0,62/0,06 dava 11/60)
-MIN_CELL_SCORE = 0.70
+# Confiança da busca por célula ("achei" em verde). Calibrada no bench sintético com a peça PRESENTE e AUSENTE da foto
+# (no uso real a foto tem só parte das peças): 0,75 e margem 0,12 sobre a 2ª deram 5 erros em 1291 respostas com
+# confiança e 2% de falsos "achei" com a peça ausente. O app repete a margem ao juntar lotes (search.js)
+MIN_CELL_SCORE = 0.75
 MIN_CELL_MARGIN = 0.12
 
 SIDES = ("top", "right", "bottom", "left")
@@ -269,31 +255,6 @@ def draw_scan(board_rect, cols, rows, margin, placed):
     return img
 
 
-def cell_patch(box_rect, cols, rows, col, row):
-    """Região da arte em volta da célula, normalizada para a célula medir MATCH_CELL px de largura."""
-    h, w = box_rect.shape[:2]
-    cwi, chi = w / cols, h / rows
-    scale = MATCH_CELL / cwi
-    cx, cy = (col + 0.5) * cwi, (row + 0.5) * chi
-    half_w, half_h = cwi * 1.8, chi * 1.8
-    # Peças da beirada: completa a janela replicando a borda da arte (o lado reto não usa essa área)
-    pad = int(np.ceil(max(half_w, half_h))) + 1
-    padded = cv2.copyMakeBorder(box_rect, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
-    x1, y1 = int(cx - half_w) + pad, int(cy - half_h) + pad
-    x2, y2 = int(cx + half_w) + pad, int(cy + half_h) + pad
-    region = padded[y1:y2, x1:x2]
-    x1, y1 = x1 - pad, y1 - pad
-    img = cv2.resize(region, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
-    return {
-        "image": img,
-        "center": ((cx - x1) * scale, (cy - y1) * scale),
-        "cell": (MATCH_CELL, chi * scale),
-        # Quantos px a célula tem na arte original: a peça da mesa é borrada até essa resolução
-        "native_cell": cwi,
-        "expected_flats": expected_flats(cols, rows, col, row),
-    }
-
-
 def expected_flats(cols, rows, col, row):
     return frozenset(s for s, cond in zip(SIDES, (row == 0, col == cols - 1, row == rows - 1, col == 0)) if cond)
 
@@ -498,54 +459,6 @@ def shape_mismatches(piece_shapes, hole, deg):
     return sum(rot[side] != hole[side] for side in known) if known else None
 
 
-def _body_frame(piece):
-    """
-    Peça endireitada em Lab, máscara e centro/raio do corpo (ponto mais interno da máscara).
-    A comparação usa a silhueta inteira: as abas mostram a arte das vizinhas e ajudam muito
-    quando a própria célula é lisa (céu, fundo).
-    """
-    up, m = piece.get("upright"), piece.get("upright_mask")
-    if up is None or m is None:
-        return None
-    binary = (m > 127).astype(np.uint8)
-    dt = cv2.distanceTransform(binary, cv2.DIST_L2, 5)
-    _, radius, _, center = cv2.minMaxLoc(dt)
-    if radius < 4:
-        return None
-    # Tira 2 px da beirada: ali a cor mistura peça e mesa
-    inner = cv2.erode(binary, np.ones((5, 5), np.uint8)) * 255
-    return cv2.cvtColor(up, cv2.COLOR_BGR2LAB), inner, radius, center
-
-
-def _rotate_point(pt, w, h, deg):
-    """Coordenada de um ponto após girar a imagem w×h `deg` graus no sentido horário."""
-    x, y = pt
-    if deg == 90:
-        return (h - 1 - y, x)
-    if deg == 180:
-        return (w - 1 - x, h - 1 - y)
-    if deg == 270:
-        return (y, w - 1 - x)
-    return (x, y)
-
-
-def _lab_hist(lab_u8, mask=None):
-    """
-    Histograma Lab (luz em 4 faixas, cor em 16 × 16) suavizado entre bins vizinhos: uma pequena
-    diferença de tom entre as fotos cai no bin ao lado em vez de zerar a semelhança.
-    """
-    h = cv2.calcHist([lab_u8], [0, 1, 2], mask, list(HIST_BINS), [0, 256, 0, 256, 0, 256]).reshape(HIST_BINS)
-    for ax in (1, 2):
-        h = (h + np.roll(h, 1, ax) * 0.5 + np.roll(h, -1, ax) * 0.5) / 2.0
-    total = float(h.sum())
-    return (h / total).astype(np.float32).ravel() if total > 0 else h.astype(np.float32).ravel()
-
-
-def _color_similarity(h1, h2):
-    """1 − distância de Bhattacharyya (0..1)."""
-    return 1.0 - float(cv2.compareHist(h1, h2, cv2.HISTCMP_BHATTACHARYYA))
-
-
 class LabAffine:
     """Transformação afim de cor em Lab (uint8 → uint8): x ↦ A·x + c."""
 
@@ -615,125 +528,394 @@ def color_normalizer(pieces, box_rect, cols, rows, scan_map=None):
     return ColorNormalizer(np.concatenate(piece_px).astype(np.float64), art_px.astype(np.float64), len(piece_px))
 
 
-# Histograma de cor (luz, a, b) e quanto a normalização de cor pode esticar o desvio de um canal
-HIST_BINS = (4, 16, 16)
+# Quanto a normalização de cor pode esticar um eixo
 COLOR_MAX_STRETCH = 2.5
 # Encolhimento da covariância para a diagonal: metade com este número de peças
 COLOR_SHRINK_PIECES = 60
 # Mínimo de células faltando para usar só elas como referência de cor da arte
 COLOR_MIN_MISSING = 20
 
-# Com centenas de peças na mesa, só as N mais parecidas na cor (e com bordas compatíveis)
-# passam pela comparação fina, que é a parte cara
-PREFILTER_KEEP = 60
+# ---------- Comparação peça × célula (as duas buscas usam) ----------
+# Cada peça e cada célula viram uma janela de FIT_WIN × o corpo (pega o começo das abas, que mostram as vizinhas) com
+# FIT_GRID × FIT_GRID px em Lab; a distância é a diferença média de cor ponto a ponto, no melhor giro. Diferente da
+# correlação (que ignora a cor média), funciona também em área lisa: céu claro ≠ céu escuro.
+FIT_GRID = 16
+FIT_WIN = 1.3
+FIT_LAB_W = np.array([0.5, 1.0, 1.0], np.float32)
+# Quanto do desvio médio de cor da peça inteira é perdoado em cada canal: sombra e brilho mudam muito a luz, pouco o tom
+FIT_FORGIVE = np.array([0.9, 0.5, 0.5], np.float32)
+# Lados retos em posição impossível (borda no miolo ou o contrário), em unidades de distância
+FIT_FLAT_PENALTY = 8.0
+# A distância exata (média do |ΔLab|) só é calculada para as células mais próximas de cada peça; as outras ficam com a RMS
+FIT_SHORTLIST = 50
+# Calibração automática: em cada rodada, a fração mais segura dos pares peça ↔ célula ensina a luz de cada foto
+FIT_ROUNDS = (0.5, 0.6, 0.7)
+FIT_MIN_PAIRS = 4
+# Nota: 0,5 quando a peça combina com esta célula FIT_MID pior que com as células de que mais gosta
+FIT_MID = 0.5
+FIT_SOFT = 0.8
 
 
-def match_cell(patch, pieces, top_k=5, hole=None, color_tf=None):
+def _fit_cells(box_rect, cols, rows):
+    """Janela de cada célula da arte: (rows·cols, px, 3) em Lab."""
+    lab = cv2.cvtColor(box_rect, cv2.COLOR_BGR2LAB)
+    h, w = lab.shape[:2]
+    k = FIT_GRID / (FIT_WIN * (w / cols + h / rows) / 2)
+    small = cv2.resize(lab, (max(1, round(w * k)), max(1, round(h * k))),
+                       interpolation=cv2.INTER_AREA if k < 1 else cv2.INTER_LINEAR).astype(np.float32)
+    sh, sw = small.shape[:2]
+    pad = FIT_GRID
+    small = cv2.copyMakeBorder(small, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    out = np.empty((rows * cols, FIT_GRID * FIT_GRID, 3), np.float32)
+    for r in range(rows):
+        for c in range(cols):
+            center = ((c + 0.5) * sw / cols + pad - 0.5, (r + 0.5) * sh / rows + pad - 0.5)
+            m = np.float32([[1, 0, (FIT_GRID - 1) / 2 - center[0]], [0, 1, (FIT_GRID - 1) / 2 - center[1]]])
+            out[r * cols + c] = cv2.warpAffine(small, m, (FIT_GRID, FIT_GRID), flags=cv2.INTER_LINEAR).reshape(-1, 3)
+    return out
+
+
+def _fit_piece(piece):
+    """Janela da peça endireitada, centrada no corpo: (Lab G×G×3 sem correção de cor, peso G×G) ou None."""
+    up, m = piece.get("upright"), piece.get("upright_mask")
+    box = body_box(m) if up is not None else None
+    if box is None:
+        return None
+    cx, cy, side = box
+    k = FIT_GRID / (FIT_WIN * side)
+    # Tira a beirada, onde a cor mistura peça e mesa, e reduz com média só de dentro da peça
+    w = cv2.erode((m > 127).astype(np.uint8), np.ones((5, 5), np.uint8)).astype(np.float32)
+    sigma = max(0.3, 0.4 / k)
+    lab = cv2.cvtColor(up, cv2.COLOR_BGR2LAB).astype(np.float32)
+    lab = cv2.GaussianBlur(lab * w[..., None], (0, 0), sigma) / np.maximum(cv2.GaussianBlur(w, (0, 0), sigma), 1e-3)[..., None]
+    t = np.float32([[k, 0, (FIT_GRID - 1) / 2 - cx * k], [0, k, (FIT_GRID - 1) / 2 - cy * k]])
+    d = cv2.warpAffine(lab, t, (FIT_GRID, FIT_GRID), flags=cv2.INTER_LINEAR)
+    wt = cv2.warpAffine(w, t, (FIT_GRID, FIT_GRID), flags=cv2.INTER_LINEAR)
+    return (d, wt) if wt.sum() > 1 else None
+
+
+def _fit_distances(labs, weights, cells, penalty, exact=True):
     """
-    Ordena as peças da mesa pela semelhança com a célula-alvo da arte.
+    Distância de cada peça a cada célula em cada giro: (peças, 4, células). `exact=False` (rodadas de calibração) refina
+    só o melhor giro de cada célula.
+    """
+    n, m = len(labs), len(cells)
+    C = cells * FIT_LAB_W
+    dk = np.array([[np.rot90(p, -k).reshape(-1, 3) for k in range(4)] for p in labs], np.float32) * FIT_LAB_W
+    w = np.array([[np.rot90(x, -k).reshape(-1) for k in range(4)] for x in weights], np.float32)
+    w /= w.sum(-1, keepdims=True)
+    wd = dk * w[..., None]
+    flat_w = w.reshape(n * 4, -1)
+    sq = ((wd * dk).sum((2, 3))[..., None] - 2 * (wd.reshape(n * 4, -1) @ C.reshape(m, -1).T).reshape(n, 4, m)
+          + (flat_w @ (C ** 2).sum(-1).T).reshape(n, 4, m))
+    mean_diff = np.stack([flat_w @ C[..., ch].T for ch in range(3)], -1).reshape(n, 4, m, 3) - wd.sum(2)[:, :, None]
+    sq -= ((2 * FIT_FORGIVE - FIT_FORGIVE ** 2) * mean_diff ** 2).sum(-1)
+    dist = np.sqrt(np.maximum(sq, 0)) + penalty
+    keep = min(FIT_SHORTLIST, m)
+    for i in range(n):
+        best = dist[i].min(0)
+        near = np.argpartition(best, keep - 1)[:keep]
+        turn = dist[i][:, near].argmin(0)
+        for k in range(4):
+            sel = near if exact else near[turn == k]
+            if not len(sel):
+                continue
+            diff = C[sel] - dk[i, k]
+            diff -= (FIT_FORGIVE * np.einsum("cqx,q->cx", diff, w[i, k]))[:, None]
+            dist[i, k, sel] = np.sqrt(np.einsum("cqx,cqx->cq", diff, diff)) @ w[i, k] + penalty[i, k, sel]
+    return dist
+
+
+def _relative(best, idx):
+    """
+    Distância de cada peça a cada célula MENOS a distância às 3 células de que ela mais gosta: uma peça parecida com
+    tudo (escura, lisa) não passa na frente da que só combina ali. Só depende da própria peça, então a nota de lotes de
+    fotos diferentes é comparável.
+    """
+    near = np.sort(best[:, idx], axis=1)[:, :3].mean(1)
+    return best - near[:, None]
+
+
+def _photo_light(raw, base, weights, dist, cells, idx, photos, places, share):
+    """
+    Corrige a cor de cada foto (inclusive a luz que muda de um lado para o outro dela) com os pares mais seguros: peça e
+    célula que se escolhem mutuamente, com a maior folga sobre a 2ª opção dos dois lados.
+    """
+    best = dist.min(1)
+    rel = _relative(best, idx)[:, idx]
+    if rel.shape[0] < 2 or rel.shape[1] < 2:
+        return base
+    first, back = rel.argmin(1), rel.argmin(0)
+    rows2, cols2 = np.partition(rel, 1, axis=1)[:, 1], np.partition(rel, 1, axis=0)[1]
+    pairs = sorted(((min(rows2[i], cols2[q]) - rel[i, q], i, idx[q]) for i, q in enumerate(first) if back[q] == i), reverse=True)
+    pairs = pairs[:max(2 * FIT_MIN_PAIRS, int(len(raw) * share))]
+
+    def features(i, k=0):
+        x = np.rot90(raw[i], -k).reshape(-1, 3) / 50.0
+        return np.column_stack([x, np.ones(len(x)), np.tile(places[i], (len(x), 1))])
+
+    out = list(base)
+    for photo in set(photos):
+        mine = [(i, j, int(dist[i, :, j].argmin())) for _, i, j in pairs if photos[i] == photo]
+        if len(mine) < FIT_MIN_PAIRS:
+            continue
+        x = np.concatenate([features(i, k) for i, _, k in mine]).astype(np.float64)
+        y = np.concatenate([cells[j] - np.rot90(base[i], -k).reshape(-1, 3) for i, j, k in mine]).astype(np.float64)
+        w0 = np.concatenate([np.rot90(weights[i], -k).reshape(-1) for i, _, k in mine]).astype(np.float64)
+        unit = w0.sum() / len(mine)
+        reg = np.diag([3 * unit] * 3 + [0.5 * unit] + [1.5 * unit] * 2)
+        w = w0
+        for _ in range(4):  # mínimos quadrados robustos: um par errado pesa pouco
+            coef = np.linalg.solve((x * w[:, None]).T @ x + reg, (x * w[:, None]).T @ y)
+            w = w0 * 4 / np.maximum(np.linalg.norm((y - x @ coef) * FIT_LAB_W, axis=1), 4)
+        for i, p in enumerate(photos):
+            if p == photo:
+                out[i] = np.clip(base[i] + (features(i) @ coef).reshape(base[i].shape), 0, 255).astype(np.float32)
+    return out
+
+
+def fit_pieces(box_rect, cols, rows, pieces, scan_map=None, color_tf=None):
+    """
+    Compara todas as peças com todas as células. Devolve (peças usadas, distância (peças, 4 giros, células), índices das
+    células possíveis, máscara (peças, 4, células) dos giros com os lados retos certos). As possíveis são as que faltam no mapa.
+    """
+    found = [(i, _fit_piece(p)) for i, p in enumerate(pieces)]
+    used = [i for i, f in found if f is not None]
+    if scan_map and len(scan_map) == cols * rows and "0" in scan_map:
+        idx = np.array([i for i, ch in enumerate(scan_map) if ch != "1"])
+    else:
+        idx = np.arange(cols * rows)
+    if not used:
+        return [], np.zeros((0, 4, cols * rows), np.float32), idx, np.zeros((0, 4, cols * rows), bool)
+    raw = [found[i][1][0] for i in used]
+    weights = [found[i][1][1] for i in used]
+    base = raw if color_tf is None else [np.clip(d @ color_tf.a.T + color_tf.c, 0, 255).astype(np.float32) for d in raw]
+    cells = _fit_cells(box_rect, cols, rows)
+    expected = [expected_flats(cols, rows, j % cols, j // cols) for j in range(cols * rows)]
+    flats_ok = np.zeros((len(used), 4, cols * rows), bool)
+    for n, i in enumerate(used):
+        flats = piece_flats(pieces[i].get("upright_mask"))
+        for k in range(4):
+            turned = rotate_sides(flats, k * 90)
+            flats_ok[n, k] = [turned == e for e in expected]
+    penalty = np.where(flats_ok, 0, FIT_FLAT_PENALTY).astype(np.float32)
+    photos = [pieces[i].get("photo", 0) for i in used]
+    places = np.array([pieces[i].get("centroid", (0, 0)) for i in used], np.float32)
+    places = (places - places.mean(0)) / np.maximum(places.std(0), 1.0)
+    labs = base
+    for share in FIT_ROUNDS:
+        dist = _fit_distances(labs, weights, cells, penalty, exact=False)
+        labs = _photo_light(raw, base, weights, dist, cells, idx, photos, places, share)
+    dist = _fit_distances(labs, weights, cells, penalty)
+    return used, dist, idx, flats_ok
+
+
+# ---------- Alinhamento da grade ----------
+# A foto da caixa quase nunca mostra a arte até a beirada das peças: a grade marcada nos cantos fica um pouco maior ou menor
+# que a real e, longe de um canto, erra a célula inteira. Aqui as próprias peças dizem onde a grade está: cada uma é
+# procurada LIVREMENTE na arte (sem supor grade) e as posições das mais seguras caem num reticulado, que é a grade real.
+ALIGN_STEP = 3            # px entre posições testadas (≈ ¼ de célula)
+ALIGN_PAD = 0.6           # células de folga em volta da arte
+ALIGN_BATCH = 24          # peças por vez (memória)
+ALIGN_MAX_PIECES = 144
+ALIGN_MIN_NCC = 0.5
+ALIGN_MIN_GAP = 0.06      # folga sobre a 2ª melhor posição
+ALIGN_MIN_PIECES = 12     # peças no reticulado para confiar nele
+ALIGN_ENOUGH = 40
+ALIGN_PERSPECTIVE = 4.0   # quanto a perspectiva é freada: com poucas peças o ajuste fica sem ela
+ALIGN_RANGE = 0.08        # quanto o passo real pode diferir do marcado
+ALIGN_TOLERANCE = 0.45    # células: desvio menor que isto fica como está (não reajusta a cada busca)
+
+
+def _free_spots(box_rect, cols, rows, pieces):
+    """Melhor posição de cada peça em qualquer lugar da arte: [(x, y) em células, giro, semelhança, folga]."""
+    lab = cv2.cvtColor(box_rect, cv2.COLOR_BGR2LAB)
+    px = FIT_GRID / FIT_WIN
+    ch, cw = lab.shape[0] / rows, lab.shape[1] / cols
+    small = cv2.resize(lab, (round(cols * px * 2 * cw / (cw + ch)), round(rows * px * 2 * ch / (cw + ch))),
+                       interpolation=cv2.INTER_AREA).astype(np.float32)
+    sh, sw = small.shape[:2]
+    pad = round(FIT_GRID / 2 + (ALIGN_PAD - 0.5) * px)
+    small = cv2.copyMakeBorder(small, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    windows = np.lib.stride_tricks.sliding_window_view(small, (FIT_GRID, FIT_GRID), axis=(0, 1))[::ALIGN_STEP, ::ALIGN_STEP]
+    ny, nx = windows.shape[:2]
+    fits = [f for f in (_fit_piece(p) for p in pieces) if f is not None]
+    if not fits:
+        return []
+    t = np.array([np.rot90(d, -k).reshape(-1, 3) for d, _ in fits for k in range(4)], np.float32)
+    w = np.array([np.rot90(m, -k).reshape(-1) for _, m in fits for k in range(4)], np.float32)
+    w /= w.sum(1, keepdims=True)
+    t -= np.einsum("nq,nqc->nc", w, t)[:, None]
+    sd = np.sqrt(np.einsum("nq,nqc->nc", w, t * t)) + 1.5
+    t *= w[..., None]
+    sim = np.empty((len(t), ny, nx), np.float32)
+    for y in range(ny):
+        total = 0
+        for c in range(3):  # correlação só dentro da peça, canal a canal: não depende da luz nem do contraste da foto
+            win = windows[y, :, c].reshape(nx, -1)
+            win = win - win.mean(1, keepdims=True)
+            var = np.maximum(w @ (win * win).T - (w @ win.T) ** 2, 0)
+            total = total + (t[..., c] @ win.T) / sd[:, c:c + 1] / (np.sqrt(var) + 1.5)
+        sim[:, y] = total / 3
+    sim = sim.reshape(len(fits), 4, ny, nx)
+    near = max(1, int(0.7 * px / ALIGN_STEP))
+
+    def peak(a, b, c):
+        curve = a - 2 * b + c
+        return 0.0 if curve >= 0 else float(np.clip(0.5 * (a - c) / curve, -0.5, 0.5))
+
+    out = []
+    for s in sim:
+        k, y, x = np.unravel_index(s.argmax(), s.shape)
+        best = float(s[k, y, x])
+        dx = peak(s[k, y, x - 1], best, s[k, y, x + 1]) if 0 < x < nx - 1 else 0.0
+        dy = peak(s[k, y - 1, x], best, s[k, y + 1, x]) if 0 < y < ny - 1 else 0.0
+        s[:, max(0, y - near):y + near + 1, max(0, x - near):x + near + 1] = -1
+        mid = FIT_GRID / 2 - pad
+        out.append((((x + dx) * ALIGN_STEP + mid) / sw * cols, ((y + dy) * ALIGN_STEP + mid) / sh * rows, k * 90,
+                    best, best - float(s.max())))
+    return out
+
+
+def _lattice(spots):
+    """Reticulado das posições: (homografia que leva o índice (col, row) à posição, índice de cada peça, quais
+    caíram no lugar) ou None. A perspectiva entra porque a foto da caixa costuma estar um pouco torta."""
+    x = np.array([s[:2] for s in spots])
+    if len(x) < ALIGN_MIN_PIECES:
+        return None
+    pitch = np.arange(1 - ALIGN_RANGE, 1 + ALIGN_RANGE, 0.001)[:, None, None]
+    skew = np.arange(-0.02, 0.0201, 0.002)[None, :, None]
+    index = []
+    for u, v in ((x[:, 0], x[:, 1]), (x[:, 1], x[:, 0])):
+        z = np.exp(2j * np.pi * (u - skew * v) / pitch).mean(2)
+        i, j = np.unravel_index(np.abs(z).argmax(), z.shape)
+        p, s = pitch[i, 0, 0], skew[0, j, 0]
+        index.append(np.round((u - s * v) / p - np.angle(z[i, j]) / (2 * np.pi)))
+    index = np.column_stack(index)
+    center, size = index.mean(0), max(1.0, float(np.ptp(index, axis=0).max()))
+    k = np.column_stack([(index - center) / size, np.ones(len(x))])
+    zero = np.zeros_like(k)
+    keep = np.ones(len(x), bool)
+    for tolerance in (0.35, 0.35, 0.3, 0.25, 0.2, 0.2):
+        if keep.sum() < ALIGN_MIN_PIECES or np.linalg.matrix_rank(k[keep]) < 3:
+            return None
+        # posição · (1 + g·col + h·row) = afim(col, row); g e h são puxados para zero (sem perspectiva)
+        rows_x = np.hstack([k, zero, -x[:, :1] * k[:, :2]])[keep]
+        rows_y = np.hstack([zero, k, -x[:, 1:] * k[:, :2]])[keep]
+        prior = np.hstack([np.zeros((2, 6)), np.eye(2) * ALIGN_PERSPECTIVE])
+        coef = np.linalg.lstsq(np.vstack([rows_x, rows_y, prior]), np.concatenate([x[keep, 0], x[keep, 1], [0, 0]]), rcond=None)[0]
+        hom = np.array([coef[:3], coef[3:6], [*coef[6:], 1.0]])
+        fit = k @ hom.T
+        keep = np.abs(x - fit[:, :2] / fit[:, 2:]).max(1) < tolerance
+    if keep.sum() < max(ALIGN_MIN_PIECES, 0.75 * len(x)):
+        return None
+    return hom @ np.array([[1 / size, 0, -center[0] / size], [0, 1 / size, -center[1] / size], [0, 0, 1]]), index.astype(int), keep
+
+
+def _at(hom, col, row):
+    p = hom @ (col, row, 1.0)
+    return p[:2] / p[2]
+
+
+def _pair_votes(art, cols, rows, pairs):
+    """Peças já confirmadas: soma da semelhança de cada uma com a arte da célula dela, nesta grade."""
+    cells = _rev_cell_descs(art, cols, rows)
+    votes = 0
+    for p in pairs:
+        d, w = (np.rot90(q, -(p["rotation"] // 90)) for q in p["desc"])
+        w = w / max(float(w.sum()), 1e-6)
+        a, b = (q - (q * w[..., None]).sum((0, 1)) for q in (d, cells[p["row"], p["col"]]))
+        cov, va, vb = ((q * w[..., None]).sum((0, 1)) for q in (a * b, a * a, b * b))
+        votes += max(0.0, float((cov / (np.sqrt(va * vb) + 2)).mean()))
+    return votes
+
+
+def align_grid(box_rect, cols, rows, pieces, pairs=None):
+    """
+    Grade real medida pelas peças. Devolve None (não deu para medir) ou dict(
+      corners: 4 cantos da grade real em frações da arte recebida (sup. esq., sup. dir., inf. dir., inf. esq.),
+      moved: True se a grade marcada precisa de correção, sure: True se a 1ª linha e a 1ª coluna são conhecidas).
+    O reticulado sozinho não diz qual é a 1ª coluna/linha: isso vem das peças confirmadas, das de borda e, sem
+    nada disso, da posição que melhor cobre a foto. O mapa não ajuda: ele foi escaneado com a mesma grade errada.
+    """
+    usable = [p for p in pieces if p.get("upright") is not None and body_box(p["upright_mask"]) is not None]
+    order = np.random.default_rng(0).permutation(len(usable))[:ALIGN_MAX_PIECES]
+    spots, mine = [], []
+    for start in range(0, len(order), ALIGN_BATCH):
+        batch = [usable[i] for i in order[start:start + ALIGN_BATCH] if _fit_piece(usable[i]) is not None]
+        for p, s in zip(batch, _free_spots(box_rect, cols, rows, batch)):
+            if s[3] >= ALIGN_MIN_NCC and s[4] >= ALIGN_MIN_GAP:
+                spots.append(s)
+                mine.append(p)
+        if len(spots) >= ALIGN_ENOUGH:
+            break
+    found = _lattice(spots)
+    if found is None:
+        return None
+    hom, index, keep = found
+    flats = [rotate_sides(piece_flats(p.get("upright_mask")), s[2]) for p, s in zip(mine, spots)]
+    options = []
+    base = np.round(_at(np.linalg.inv(hom), 0.5, 0.5)).astype(int)
+    k = min(1.0, 16 * cols / box_rect.shape[1])
+    small = cv2.resize(box_rect, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if pairs else None
+    for dr in range(-2, 3):
+        for dc in range(-2, 3):
+            first = base + (dc, dr)
+            cells = index[keep] - first
+            if (cells < 0).any() or (cells >= (cols, rows)).any():
+                continue
+            corners = [_at(hom, *(first - 0.5 + (c, r))) / (cols, rows) for c, r in ((0, 0), (cols, 0), (cols, rows), (0, rows))]
+            off = np.abs(np.array(corners) - ((0, 0), (1, 0), (1, 1), (0, 1))) * (cols, rows)
+            proof = 0.0
+            for (c, r), f in zip(cells, (f for f, k in zip(flats, keep) if k)):
+                proof += 0 if not f else 2.0 if f == expected_flats(cols, rows, c, r) else -2.0
+            if pairs:
+                proof += 2.0 * _pair_votes(warp_grid(small, corners), cols, rows, pairs)
+            options.append((proof - 0.5 * float((off ** 2).mean()), proof, corners, float(off.max())))
+    if not options:
+        return None
+    options.sort(key=lambda o: o[0], reverse=True)
+    _, proof, corners, off = options[0]
+    return {"corners": [[float(x), float(y)] for x, y in corners], "moved": off > ALIGN_TOLERANCE,
+            "sure": len(options) == 1 or proof - max(o[1] for o in options[1:]) >= 3.0, "pieces": int(keep.sum())}
+
+
+def warp_grid(box_rect, corners):
+    """A arte recortada de novo pelos cantos dados (frações da arte); fora da foto repete a beirada."""
+    h, w = box_rect.shape[:2]
+    src = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    dst = np.float32([[x * w, y * h] for x, y in corners])
+    return cv2.warpPerspective(box_rect, cv2.getPerspectiveTransform(src, dst), (w, h),
+                               flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+
+
+def match_cell(box_rect, cols, rows, col, row, pieces, top_k=5, hole=None, color_tf=None, scan_map=None):
+    """
+    Ordena as peças da mesa para a célula (col, row) da arte.
     `hole`: formato do buraco no tabuleiro (hole_shapes), se conhecido — cada lado que não bate com
     a peça naquela rotação pesa HOLE_MISMATCH (filtro suave: a medida dos lados pode errar).
-    `color_tf`: ColorNormalizer das fotos da mesa para as cores da caixa (cor e desenho).
-    Retorna lista (melhor primeiro) de dict(piece, rotation, score, visual, color, flats_ok, shape_ok).
+    `color_tf`: ColorNormalizer das fotos da mesa para as cores da caixa (ponto de partida da calibração).
+    Retorna lista (melhor primeiro) de dict(piece, rotation, score, distance, flats_ok, shape_ok).
     """
-    region_lab = cv2.cvtColor(patch["image"], cv2.COLOR_BGR2LAB)
-    rh, rw = region_lab.shape[:2]
-    cx, cy = patch["center"]
-    cell_w, cell_h = patch["cell"]
-    reach = MATCH_REACH * cell_w
-    expected = patch["expected_flats"]
-
-    # Histograma de cor da célula (com um pouco das vizinhas, como as abas da peça)
-    hx1, hy1 = int(max(0, cx - cell_w * 0.65)), int(max(0, cy - cell_h * 0.65))
-    hx2, hy2 = int(min(rw, cx + cell_w * 0.65)), int(min(rh, cy + cell_h * 0.65))
-    cell_hist = _lab_hist(region_lab[hy1:hy2, hx1:hx2])
-    # Célula lisa (céu, fundo): o desenho não diferencia peças, a cor sim → peso do visual pela textura
-    cell_std = float(region_lab[hy1:hy2, hx1:hx2, 0].std())
-    w_visual = float(np.clip(cell_std / 25.0, 0.25, 0.75))
-
-    down = patch.get("native_cell", cell_w) / cell_w
-
-    # Pré-filtro barato: histograma de cor + lados retos compatíveis com a posição da célula
+    used, dist, idx, flats_ok = fit_pieces(box_rect, cols, rows, pieces, scan_map, color_tf)
+    if not used:
+        return []
+    cell = row * cols + col
+    best = dist.min(1)
+    near = best[:, cell] - _relative(best, idx)[:, cell]
     use_hole = bool(hole) and any(v is not None for v in hole.values())
-
-    def shape_factor(shapes, deg):
-        miss = shape_mismatches(shapes, hole, deg) if use_hole else None
-        return 1.0 if miss is None else HOLE_MISMATCH ** min(miss, HOLE_MAX_MISMATCHES)
-
-    pre = []
-    for piece in pieces:
-        flats = piece_flats(piece.get("upright_mask"))
-        flats_ok = any(rotate_sides(flats, deg) == expected for deg, _ in ROTATIONS)
-        shapes = side_shapes(piece.get("upright_mask")) if use_hole else None
-        best_shape = max(shape_factor(shapes, deg) for deg, _ in ROTATIONS)
-        piece_lab = cv2.cvtColor(piece["crop"], cv2.COLOR_BGR2LAB)
-        if color_tf is not None:
-            piece_lab = color_tf(piece_lab)
-        color = _color_similarity(cell_hist, _lab_hist(piece_lab, piece["mask"]))
-        pre.append((color * (1.0 if flats_ok else 0.5) * best_shape, color, flats, shapes, piece))
-    pre.sort(key=lambda t: t[0], reverse=True)
-
     results = []
-    for _, color, flats, shapes, piece in pre[:PREFILTER_KEEP]:
-        frame = _body_frame(piece)
-        if frame is None:
-            continue
-        lab_full, mask_full, radius, body_c = frame
-        if color_tf is not None:
-            lab_full = color_tf(lab_full)
-        texture = min(1.0, float(lab_full[:, :, 0][mask_full > 0].std()) / MIN_TEXTURE_STD) if (mask_full > 0).any() else 0.0
-
-        best, best_rot = -1.0, 0
-        allowed = [deg for deg, _ in ROTATIONS if rotate_sides(flats, deg) == expected]
-        flats_ok = bool(allowed)
-        # Corpo da peça em px: conhecido pela folha A4 (mm × px/mm) ou estimado pelo raio inscrito
-        bodies = [piece["body_px"] * f for f in KNOWN_BODY_STEPS] if piece.get("body_px") \
-            else [k * radius for k in BODY_FROM_RADIUS]
-        for body in bodies:
-            # O corpo mede cell_w px na arte normalizada
-            scale = cell_w / body
-            tw, th = int(round(lab_full.shape[1] * scale)), int(round(lab_full.shape[0] * scale))
-            if tw < 8 or th < 8:
-                continue
-            tpl_lab = cv2.resize(lab_full, (tw, th), interpolation=cv2.INTER_AREA)
-            # A arte da caixa costuma ter bem menos px por peça que a foto da mesa: iguala a nitidez
-            if down < 0.9:
-                small = (max(2, int(round(tw * down))), max(2, int(round(th * down))))
-                tpl_lab = cv2.resize(cv2.resize(tpl_lab, small, interpolation=cv2.INTER_AREA), (tw, th),
-                                     interpolation=cv2.INTER_CUBIC)
-            tpl_mask = cv2.resize(mask_full, (tw, th), interpolation=cv2.INTER_NEAREST)
-            bc = (body_c[0] * scale, body_c[1] * scale)
-            for deg, code in ROTATIONS:
-                if flats_ok and deg not in allowed:
-                    continue
-                tpl = _rotate(tpl_lab, code)
-                tm = _rotate(tpl_mask, code)
-                t_h, t_w = tpl.shape[:2]
-                bx, by = _rotate_point(bc, tw, th, deg)
-                # Posições em que o centro do corpo fica a até `reach` do centro da célula
-                xa, ya = int(np.floor(cx - bx - reach)), int(np.floor(cy - by - reach))
-                xb, yb = int(np.ceil(cx - bx + reach)) + t_w + 1, int(np.ceil(cy - by + reach)) + t_h + 1
-                xa, ya, xb, yb = max(0, xa), max(0, ya), min(rw, xb), min(rh, yb)
-                if xb - xa < t_w or yb - ya < t_h or not tm.any():
-                    continue
-                m3 = cv2.merge([tm.astype(np.float32) / 255.0] * 3)
-                res = cv2.matchTemplate(region_lab[ya:yb, xa:xb].astype(np.float32), tpl.astype(np.float32),
-                                        cv2.TM_CCOEFF_NORMED, mask=m3)
-                v = float(np.nanmax(res)) if np.isfinite(res).any() else -1.0
-                s_ = v * texture
-                # A rotação escolhida também precisa encaixar no buraco
-                if s_ * shape_factor(shapes, deg) > best * shape_factor(shapes, best_rot):
-                    best, best_rot = s_, deg
-
-        score = w_visual * max(0.0, best) + (1 - w_visual) * color
-        if not flats_ok:
-            score *= 0.5  # borda/canto na posição errada: quase certamente outra peça
-        factor = shape_factor(shapes, best_rot)
-        score *= factor
-        results.append({"piece": piece, "rotation": best_rot, "score": score, "visual": best,
-                        "color": color, "flats_ok": flats_ok,
-                        "shape_ok": None if not use_hole else factor == 1.0})
-
+    for n, i in enumerate(used):
+        shapes = side_shapes(pieces[i].get("upright_mask")) if use_hole else None
+        options = []
+        for k in range(4):
+            miss = shape_mismatches(shapes, hole, k * 90) if use_hole else None
+            factor = 1.0 if miss is None else HOLE_MISMATCH ** min(miss, HOLE_MAX_MISMATCHES)
+            rel = float(dist[n, k, cell] - near[n])
+            options.append((factor / (1.0 + np.exp((rel - FIT_MID) / FIT_SOFT)), k, factor))
+        score, k, factor = max(options)
+        results.append({"piece": pieces[i], "rotation": k * 90, "score": float(score), "distance": float(dist[n, k, cell]),
+                        "flats_ok": bool(flats_ok[n, k, cell]), "shape_ok": None if not use_hole else factor == 1.0})
     results.sort(key=lambda x: x["score"], reverse=True)
     return results[:top_k]
 
@@ -771,15 +953,9 @@ def draw_candidates(table_bgr, ranked, confident, ranks=None):
 
 
 # ---------- Busca inversa: cada peça solta → células onde ela pode ir ----------
-# Descritor: janela de REV_WIN × o corpo (pega o começo das abas, que mostram as vizinhas) reduzida a
-# REV_GRID × REV_GRID px em Lab, nas 4 rotações. No bench sintético (40-150 peças entre ~600 células):
-# célula certa em 1º para ~75% das peças, entre as 5 primeiras para ~91%, em < 1 s.
+# Assinatura de cor guardada com as peças confirmadas (e a arte da célula no mesmo formato), para calibrar a cor
 REV_GRID = 16
 REV_WIN = 1.3
-REV_LAB_W = np.array([0.5, 1.0, 1.0], np.float32)
-# A 1ª etapa (distância ao quadrado, vetorizada) escolhe estas células por peça; a 2ª reordena com a
-# distância exata (média do |ΔLab| por pixel, que pesa menos os pixels destoantes)
-REV_SHORTLIST = 40
 # Nota (0..1) a partir da qual a 1ª célula é dada como certa ("vai aqui"): no bench, 2/3 das peças
 # passam e 90% delas estão certas
 LOCATE_CONFIDENT = 0.9
@@ -911,50 +1087,23 @@ def locate_pieces(box_rect, cols, rows, pieces, scan_map=None, color_tf=None, to
     `score` 0..1 relativo: 1 = bem melhor que a 2ª opção daquela peça; `rotation`: quanto girar a peça
     (sentido horário, como no match_cell).
     """
-    cells_desc = _rev_cell_descs(box_rect, cols, rows)
-    if scan_map and len(scan_map) == cols * rows and "0" in scan_map:
-        idx = np.array([i for i, ch in enumerate(scan_map) if ch != "1"])
-    else:
-        idx = np.arange(cols * rows)
-    C = cells_desc.reshape(cols * rows, -1, 3)[idx] * REV_LAB_W          # N × px × 3
-    Cf = C.reshape(len(idx), -1).astype(np.float64)
-    C2 = (C.astype(np.float64) ** 2).sum(-1)                              # N × px
-    results = []
-    for piece in pieces:
-        desc = _rev_piece_desc(piece, color_tf)
-        if desc is None:
-            results.append(None)
-            continue
-        d, w = desc
-        sq = np.zeros((len(idx), 4))
-        rots = []
-        for k in range(4):  # peça girada k × 90° no sentido horário
-            dk = np.rot90(d, -k).reshape(-1, 3) * REV_LAB_W
-            wk = np.rot90(w, -k).reshape(-1).astype(np.float64)
-            rots.append((dk, wk))
-            t1 = (wk * (dk.astype(np.float64) ** 2).sum(-1)).sum()
-            sq[:, k] = (t1 - 2 * (Cf @ (wk[:, None] * dk).reshape(-1)) + C2 @ wk) / max(wk.sum(), 1e-6)
-        short = np.argsort(sq.min(1))[:REV_SHORTLIST]
-        exact = np.zeros((len(short), 4))
-        for k, (dk, wk) in enumerate(rots):
-            diff = np.sqrt(((C[short] - dk[None]) ** 2).sum(-1))           # S × px
-            exact[:, k] = (diff * wk[None]).sum(1) / max(wk.sum(), 1e-6)
-        best_rot = exact.argmin(1)
-        best = exact.min(1)
-        order = np.argsort(best)
-        d1 = best[order[0]]
-        d2 = best[order[1]] if len(order) > 1 else d1 * 2
+    used, dist, idx, _ = fit_pieces(box_rect, cols, rows, pieces, scan_map, color_tf)
+    results = [None] * len(pieces)
+    for n, i in enumerate(used):
+        best = dist[n].min(0)[idx]
+        order = np.argsort(best)[:max(2, top_k)]
+        d1 = float(best[order[0]])
+        d2 = float(best[order[1]]) if len(order) > 1 else d1 * 2
         out = []
         for j in order[:top_k]:
-            cell = int(idx[short[j]])
-            dist = float(best[j])
+            cell, d = int(idx[j]), float(best[j])
             out.append({
                 "col": cell % cols, "row": cell // cols,
                 # rotação no sentido horário que leva a peça endireitada à orientação da arte
-                "rotation": int(best_rot[j]) * 90,
-                "distance": dist,
-                "score": float(np.clip((d2 - dist) / max(d2, 1e-6) * 4 + 0.5, 0, 1)) if j == order[0]
-                else float(np.clip(0.5 - (dist - d1) / max(d1, 1e-6), 0, 1)),
+                "rotation": int(dist[n, :, cell].argmin()) * 90,
+                "distance": d,
+                "score": float(np.clip((d2 - d) / max(d2, 1e-6) * 4 + 0.5, 0, 1)) if j == order[0]
+                else float(np.clip(0.5 - (d - d1) / max(d1, 1e-6), 0, 1)),
             })
-        results.append(out)
+        results[i] = out
     return results

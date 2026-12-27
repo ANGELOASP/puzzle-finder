@@ -912,7 +912,7 @@ const Workspace = (() => {
 
   function artWindow(cell) {
     const p = currentPuzzle;
-    const key = `${p.id}:${cell.col},${cell.row}:${grid.boxBitmap ? grid.boxBitmap.width : 0}`;
+    const key = `${p.id}:${cell.col},${cell.row}:${grid.boxBitmap ? grid.boxBitmap.width : 0}:${JSON.stringify(p.box_corners)}`;
     if (artCache.has(key)) return artCache.get(key);
     let win = null;
     const corners = p.box_corners;
