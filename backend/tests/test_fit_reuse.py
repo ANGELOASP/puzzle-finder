@@ -112,3 +112,20 @@ def test_checked_grid_is_not_measured_again(monkeypatch):
     grid["sure"] = False  # numeração no palpite: continua sendo medida
     assert main.aligned_art("arte", "k2", COLS, ROWS, [], None, ["a"])[2] is False
     main._grids.clear()
+
+
+def test_prepare_gives_way_to_other_searches():
+    inside = []
+    main.JOB_QUEUE.run("busca", lambda: inside.append(main.JOB_QUEUE.busy()))
+    assert inside == [True] and not main.JOB_QUEUE.busy()
+
+
+def test_prepared_photos_give_the_same_answers_without_comparing_again(search):
+    located = lambda key: main.process_locate_pieces([], search.box, COLS, ROWS, MAP, None, 5, [], key)
+    ready = main.process_prepare([], search.box, COLS, ROWS, MAP, None, [], "arte", {}, False)
+    assert ready["photos"][0]["key"] == "foto" and not ready["timing"]["fit_reused"]
+    for cell in search.cells[::9]:
+        fast = search(cell)
+        assert fast["timing"]["fit_reused"] and fast["candidates"] == search(cell, art_key=None)["candidates"]
+    fast, slow = located("arte"), located(None)
+    assert fast["timing"]["fit_reused"] and not slow["timing"]["fit_reused"] and fast["pieces"] == slow["pieces"]

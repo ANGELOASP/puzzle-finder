@@ -1185,19 +1185,21 @@ def calibrated_normalizer(base_tf, box_rect, cols, rows, pairs):
     return LabAffine(a * t + (1 - a) * base_tf.a, a * c + (1 - a) * base_tf.c), n
 
 
-def locate_pieces(box_rect, cols, rows, pieces, scan_map=None, color_tf=None, top_k=5, keep=None):
+def locate_pieces(box_rect, cols, rows, pieces, scan_map=None, color_tf=None, top_k=5, table=None):
     """
     Para cada peça, as `top_k` células mais prováveis (entre as que faltam no mapa, se houver):
     lista paralela a `pieces` de [dict(col, row, rotation, distance, score)] ou None (peça sem silhueta).
     `score` 0..1 relativo: 1 = bem melhor que a 2ª opção daquela peça; `rotation`: quanto girar a peça
-    (sentido horário, como no match_cell). `keep`: função que recebe a comparação pronta (FitTable) para guardar.
+    (sentido horário, como no match_cell). `table`: comparação já pronta (FitTable) destas peças com esta arte.
     """
-    used, dist, idx, flats_ok = fit_pieces(box_rect, cols, rows, pieces, scan_map, color_tf)
-    if keep:
-        keep(FitTable(used, dist, flats_ok))
+    if table is None:
+        used, dist, idx, _ = fit_pieces(box_rect, cols, rows, pieces, scan_map, color_tf)
+    else:
+        used, dist, idx = table.used, table.dist, missing_cells(cols, rows, scan_map)
     results = [None] * len(pieces)
     for n, i in enumerate(used):
-        best = dist[n].min(0)[idx]
+        near = dist[n].astype(np.float32)
+        best = near.min(0)[idx]
         order = np.argsort(best)[:max(2, top_k)]
         d1 = float(best[order[0]])
         d2 = float(best[order[1]]) if len(order) > 1 else d1 * 2
@@ -1207,7 +1209,7 @@ def locate_pieces(box_rect, cols, rows, pieces, scan_map=None, color_tf=None, to
             out.append({
                 "col": cell % cols, "row": cell // cols,
                 # rotação no sentido horário que leva a peça endireitada à orientação da arte
-                "rotation": int(dist[n, :, cell].argmin()) * 90,
+                "rotation": int(near[:, cell].argmin()) * 90,
                 "distance": d,
                 "score": float(np.clip((d2 - d) / max(d2, 1e-6) * 4 + 0.5, 0, 1)) if j == order[0]
                 else float(np.clip(0.5 - (d - d1) / max(d1, 1e-6), 0, 1)),
