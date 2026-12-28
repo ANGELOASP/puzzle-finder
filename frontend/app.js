@@ -2166,15 +2166,17 @@ async function editBoxCorners() {
   await saveBoxCorners(res.corners.map(([x, y]) => [Number(x.toFixed(5)), Number(y.toFixed(5))]));
 }
 
-// O servidor mediu a grade pelas próprias peças e ela não bate com os cantos marcados: usa a medida daqui em diante
+// O servidor mediu a grade pelas próprias peças e ela não bate com os cantos marcados: usa a medida daqui em diante.
+// Devolve true se a grade mudou
 async function applyGridFix(fix) {
   const p = currentPuzzle;
-  if (!p || !fix || fix.puzzleId !== p.id || fix.artBlob !== grid.artBlob || !Array.isArray(p.box_corners)) return;
+  if (!p || !fix || fix.puzzleId !== p.id || fix.artBlob !== grid.artBlob || !Array.isArray(p.box_corners)) return false;
   await saveBoxCorners(Grid.refineCorners(p.box_corners, fix.corners));
-  if (currentPuzzle !== p) return;
+  if (currentPuzzle !== p) return false;
   notify(fix.sure
     ? 'Grade da arte ajustada pelas suas peças.'
     : 'Grade da arte ajustada pelas suas peças. Confira no mapa se a 1ª coluna e a 1ª linha estão certas.', 'success', 8000);
+  return true;
 }
 
 async function saveBoxCorners(corners) {

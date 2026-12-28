@@ -135,6 +135,23 @@ const Workspace = (() => {
     scheduleCount();
   }
 
+  // A grade da arte mudou no meio do uso: o que foi comparado na grade antiga aponta para a casa vizinha
+  function gridChanged(fix) {
+    Search.dropOldGrid(state.locateParts, fix);
+    if (dlg.open && state.cmp && !state.cmp.loadingMore) dlg.close();
+    if (state.located) {
+      state.located = null;
+      state.locatedFor = null;
+      state.rejected.clear();
+      state.review = null;
+      refreshAssign();
+      renderLocate();
+      renderMarks();
+      $('locateIntro').textContent = 'A grade da arte foi corrigida. Localize de novo para ver as casas certas.';
+    }
+    persist();
+  }
+
   // Fotos que já foram localizadas (as concluídas ficam de fora)
   const photosSignature = () => tablePhotos.filter((p) => !p.done).map((p) => p.id).join('|');
 
@@ -1337,5 +1354,5 @@ const Workspace = (() => {
     return { pieces: state.located ? state.located.pieces : [], placed: state.placedPieces, placeOf, openLocate };
   }
 
-  return { addRing, remoteChanged, bankApi, onGridMode, refresh, onScanned, onPhotosChanged, onMapTap, openFindResults, calibPayload, leavePuzzle, get mode() { return state.mode; } };
+  return { gridChanged, addRing, remoteChanged, bankApi, onGridMode, refresh, onScanned, onPhotosChanged, onMapTap, openFindResults, calibPayload, leavePuzzle, get mode() { return state.mode; } };
 })();

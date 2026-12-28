@@ -90,7 +90,11 @@ const Multi = (() => {
     render();
     try {
       if (apiWakeup) await apiWakeup;
-      for (const it of items.filter((i) => i.status === 'wait' || i.status === 'err')) {
+      // Se a grade mudar no meio, as peças já buscadas voltam para a fila: cada uma é tentada no máximo duas vezes
+      const tries = new Map();
+      const next = () => items.find((i) => (i.status === 'wait' && (tries.get(i) || 0) < 2) || (i.status === 'err' && !tries.has(i)));
+      for (let it = next(); it; it = next()) {
+        tries.set(it, (tries.get(it) || 0) + 1);
         it.status = 'run';
         render();
         try {
@@ -147,5 +151,11 @@ const Multi = (() => {
   $('multiOpen').addEventListener('toggle', render);
   render();
 
-  return { add, render };
+  // A grade da arte mudou: resultados prontos valiam para a grade antiga e precisam de nova busca
+  function gridChanged() {
+    for (const it of items) if (it.status === 'done' || it.status === 'none') { it.status = 'wait'; it.data = it.more = null; }
+    render();
+  }
+
+  return { add, render, gridChanged };
 })();
