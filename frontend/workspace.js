@@ -207,19 +207,9 @@ const Workspace = (() => {
     const key = `${grid.scanMap || ''}|${photos.map((x) => x.id).join(',')}`;
     if (state.locateKey !== key) { state.locateParts = []; state.locateKey = key; }
     const parts = state.locateParts;
-    const calib = calibPayload();
     const buildForm = (chunk) => {
-      const form = new FormData();
-      Search.appendPhotos(form, chunk);
-      Search.appendArt(form);
-      form.append('cols', p.cols);
-      form.append('rows', p.rows);
+      const form = buildGridForm(chunk);
       form.append('top_k', '5');
-      if (grid.scanMap) form.append('scan_map', grid.scanMap);
-      if (calib.length) form.append('calib', JSON.stringify(calib));
-      if (gridChecked()) form.append('grid_checked', 'true');
-      if (foundCells.size) form.append('placed', [...foundCells].map(([cell, turn]) => `${cell}:${turn}`).join(','));
-      if (p.width_cm > 0) form.append('piece_mm', String((p.width_cm * 10) / p.cols));
       return form;
     };
     try {
@@ -485,6 +475,7 @@ const Workspace = (() => {
 
   function scheduleCount() {
     clearTimeout(countTimer);
+    Prepare.schedule();
     if (!currentPuzzle || !isGridPuzzle(currentPuzzle)) { renderCountRow(); return; }
     countTimer = setTimeout(countMissing, 500);
     renderCountRow();
@@ -510,6 +501,7 @@ const Workspace = (() => {
     } finally {
       counting.on = false;
       renderCountRow();
+      Prepare.schedule();
       if (counting.again || tablePhotos.some((p) => !p.counted && !counting.error)) { counting.again = false; scheduleCount(); }
     }
   }
@@ -533,6 +525,8 @@ const Workspace = (() => {
       text = `${total} ${total === 1 ? 'peça achada' : 'peças achadas'} em ${counted.length} ${counted.length === 1 ? 'foto' : 'fotos'}`;
       text += confirmed === counted.length ? ' · todas conferidas ✓' : ` · ${confirmed} de ${counted.length} conferidas`;
       if (pending) text += ` · ${pending} sem contar`;
+      const prep = Prepare.status();
+      if (prep) text += prep === 'working' ? ' · preparando a busca…' : ' · busca pronta';
     }
     $('countText').textContent = text;
     row.classList.remove('hidden');
@@ -1275,6 +1269,7 @@ const Workspace = (() => {
       const n = tablePhotos.length;
       notify(`Sessão anterior recuperada: ${n} ${n === 1 ? 'foto' : 'fotos'}${state.located ? ' e o resultado do "onde vai cada peça"' : ''}.`, 'info', 5000);
     }
+    Prepare.schedule();
     Collab.ready(); // com a sessão deste aparelho de volta, a sincronização pode começar
     state.persistOff = false;
   }
@@ -1355,5 +1350,5 @@ const Workspace = (() => {
     return { pieces: state.located ? state.located.pieces : [], placed: state.placedPieces, placeOf, openLocate };
   }
 
-  return { gridChanged, addRing, remoteChanged, bankApi, onGridMode, refresh, onScanned, onPhotosChanged, onMapTap, openFindResults, calibPayload, leavePuzzle, get mode() { return state.mode; } };
+  return { renderPrepare: renderCountRow, gridChanged, addRing, remoteChanged, bankApi, onGridMode, refresh, onScanned, onPhotosChanged, onMapTap, openFindResults, calibPayload, leavePuzzle, get mode() { return state.mode; } };
 })();

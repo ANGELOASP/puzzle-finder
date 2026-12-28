@@ -1335,16 +1335,13 @@ async function holeBlob() {
 }
 
 // Requisição da busca por célula do mapa
-async function buildFindCellForm(tableItems, { annotate = true } = {}) {
+// O que toda comparação com a arte leva: fotos, arte, mapa e o que já foi confirmado
+function buildGridForm(tableItems) {
   const formData = new FormData();
   Search.appendPhotos(formData, tableItems); // fotos (com chave do servidor ou arquivo) ou quadros soltos da câmera
   Search.appendArt(formData);
   formData.append('cols', currentPuzzle.cols);
   formData.append('rows', currentPuzzle.rows);
-  formData.append('col', grid.cell.col);
-  formData.append('row', grid.cell.row);
-  formData.append('top_k', '5');
-  formData.append('annotate', annotate ? 'true' : 'false');
   // Largura de uma peça: com a folha A4 na foto, o servidor sabe o tamanho exato de cada peça
   if (currentPuzzle.width_cm > 0) formData.append('piece_mm', String((currentPuzzle.width_cm * 10) / currentPuzzle.cols));
   // As peças soltas são as que faltam: as cores dessas células da arte calibram as cores das fotos
@@ -1354,6 +1351,15 @@ async function buildFindCellForm(tableItems, { annotate = true } = {}) {
   if (calib.length) formData.append('calib', JSON.stringify(calib));
   if (gridChecked()) formData.append('grid_checked', 'true');
   if (foundCells.size) formData.append('placed', [...foundCells].map(([cell, turn]) => `${cell}:${turn}`).join(','));
+  return formData;
+}
+
+async function buildFindCellForm(tableItems, { annotate = true } = {}) {
+  const formData = buildGridForm(tableItems);
+  formData.append('col', grid.cell.col);
+  formData.append('row', grid.cell.row);
+  formData.append('top_k', '5');
+  formData.append('annotate', annotate ? 'true' : 'false');
   try {
     const hole = await holeBlob();
     if (hole) formData.append('hole_file', hole, 'hole.jpg');
@@ -2032,6 +2038,7 @@ async function buildArt() {
   if (grid.cell) selectCell(grid.cell.col, grid.cell.row);
   checkReady();
   Workspace.refresh({ autoOpen: true });
+  Prepare.schedule();
 }
 
 async function renderMapImage(resetZoom = false) {

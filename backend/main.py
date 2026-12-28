@@ -68,6 +68,10 @@ class JobQueue:
                 self.running = [t for t in self.running if t[0] is not ticket]
                 self.cond.notify_all()
 
+    def busy(self):
+        with self.cond:
+            return bool(self.waiting or self.running)
+
     def status(self, rid):
         with self.cond:
             ids = [r for _, r in self.waiting]
@@ -460,6 +464,27 @@ def store_fit(key, table, scan_map, pairs, calib_used, color_used):
     return known
 
 
+def ready_fit(box, art_key, cols, rows, photos, pieces, scan_map, pairs, placed, checked, timing, reuse=True):
+    """
+    Comparação de todas as peças destas fotos com a arte, guardada de uma busca (ou preparação) anterior ou feita agora.
+    Devolve (comparação, correção da grade, grade conferida?). `reuse=False`: peças que não vieram do cache.
+    """
+    started = time.perf_counter()
+    box, grid_fix, grid_checked = aligned_art(box, art_key, cols, rows, pieces, pairs, [p.key for p in photos], placed, checked)
+    timing["align_grid_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    started = time.perf_counter()
+    key = fit_key(art_key, cols, rows, grid_fix, photos) if reuse else None
+    fit = stored_fit(key, scan_map, pairs)
+    timing["fit_reused"] = fit is not None
+    if fit is None:
+        color_tf = grid_engine.color_normalizer(pieces, box, cols, rows, scan_map)
+        color_tf, calib_used = grid_engine.calibrated_normalizer(color_tf, box, cols, rows, pairs)
+        used, dist, _, flats_ok = grid_engine.fit_pieces(box, cols, rows, pieces, scan_map, color_tf)
+        fit = store_fit(key, grid_engine.FitTable(used, dist, flats_ok), scan_map, pairs, calib_used, color_tf is not None)
+    timing["compare_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    return fit, grid_fix, grid_checked
+
+
 def piece_thumb(piece):
     """Miniatura JPEG (base64) da peça endireitada, com o fundo da foto em volta."""
     img = piece["upright"] if piece.get("upright") is not None else piece["crop"]
@@ -646,17 +671,55 @@ async def locate_pieces(
     result["box_key"] = art_key
     return result
 
+
+@app.post("/api/prepare")
+async def prepare(
+    table_files: Optional[List[UploadFile]] = File(None),
+    box_file: Optional[UploadFile] = File(None),
+    box_key: Optional[str] = Form(None),
+    cols: int = Form(...),
+    rows: int = Form(...),
+    scan_map: Optional[str] = Form(None),
+    piece_mm: Optional[float] = Form(None),
+    calib: Optional[str] = Form(None),
+    placed: Optional[str] = Form(None),
+    grid_checked: bool = Form(False),
+    photo_refs: Optional[str] = Form(None),
+    user_id: Optional[str] = Depends(require_user),
+):
+    """
+    Adianta a comparação destas fotos enquanto o usuário ainda escolhe a peça: a busca seguinte já a encontra pronta.
+    Nunca entra na fila: com o servidor ocupado responde 503 e o app tenta mais tarde.
+    """
+    check_grid(cols, rows)
+    if JOB_QUEUE.busy():
+        raise HTTPException(status_code=503, detail="Servidor ocupado com outra busca.")
+    tables = await read_tables(None, table_files, photo_refs)
+    box_bytes, art_key = await read_art(box_file, box_key)
+    if piece_mm is not None and not (3.0 <= piece_mm <= 100.0):
+        piece_mm = None
+    result = await run_in_threadpool(heavy(process_prepare), tables, box_bytes, cols, rows, scan_map, piece_mm,
+                                     parse_calib(calib, cols, rows), art_key, parse_placed(placed, cols, rows), grid_checked)
+    result["box_key"] = art_key
+    return result
+
+
+def process_prepare(tables, box_bytes, cols, rows, scan_map, piece_mm, pairs, art_key, placed, checked):
+    timing = {}
+    photos, pieces = segment_tables(tables, piece_mm)
+    _, grid_fix, sure = ready_fit(img_bytes_to_cv2(box_bytes), art_key, cols, rows, photos, pieces, scan_map, pairs, placed,
+                                  checked, timing)
+    return {"pieces_detected": len(pieces), "photos": photos_summary(photos), "grid_fix": grid_fix, "grid_checked": sure,
+            "timing": timing}
+
+
 def process_locate_pieces(tables, box_bytes, cols, rows, scan_map, piece_mm, top_k, pairs=None, art_key=None,
                           placed=None, checked=False):
     box = img_bytes_to_cv2(box_bytes)
     photos, pieces = segment_tables(tables, piece_mm)
-    box, grid_fix, grid_checked = aligned_art(box, art_key, cols, rows, pieces, pairs, [p.key for p in photos], placed, checked)
-    color_tf = grid_engine.color_normalizer(pieces, box, cols, rows, scan_map)
-    color_tf, calib_used = grid_engine.calibrated_normalizer(color_tf, box, cols, rows, pairs)
-    key = fit_key(art_key, cols, rows, grid_fix, photos)
-    located = grid_engine.locate_pieces(
-        box, cols, rows, pieces, scan_map, color_tf, top_k=top_k,
-        keep=lambda table: store_fit(key, table, scan_map, pairs, calib_used, color_tf is not None))
+    timing = {}
+    fit, grid_fix, grid_checked = ready_fit(box, art_key, cols, rows, photos, pieces, scan_map, pairs, placed, checked, timing)
+    located = grid_engine.locate_pieces(box, cols, rows, pieces, scan_map, top_k=top_k, table=fit["table"])
     out = []
     for i, (p, cands) in enumerate(zip(pieces, located)):
         if not cands:
@@ -687,8 +750,9 @@ def process_locate_pieces(tables, box_bytes, cols, rows, scan_map, piece_mm, top
         "pieces": out,
         "grid_fix": grid_fix,
         "grid_checked": grid_checked,
+        "timing": timing,
         "pieces_detected": len(pieces),
-        "calibration": {"pairs": calib_used, "color_normalizer_used": color_tf is not None},
+        "calibration": {"pairs": fit["calib_used"], "color_normalizer_used": fit["color_used"]},
         "photos": photos_summary(photos),
         "missing_cells": scan_map.count("0") if scan_map and len(scan_map) == cols * rows else cols * rows,
     }
@@ -923,20 +987,9 @@ def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
         hole = grid_engine.hole_shapes(img_bytes_to_cv2(hole_bytes), 3, 3, 0, 1, 1,
                                        flats=grid_engine.expected_flats(cols, rows, col, row))
     timing["hole_shape_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
-    stage_started = time.perf_counter()
-    box, grid_fix, grid_checked = aligned_art(box, art_key, cols, rows, pieces, pairs, [p.key for p in photos], placed, checked)
-    timing["align_grid_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
-    stage_started = time.perf_counter()
     # Com `annotate` as peças vêm da foto inteira, não do cache, e a comparação guardada pode ser de outra separação
-    key = None if annotate else fit_key(art_key, cols, rows, grid_fix, photos)
-    fit = stored_fit(key, scan_map, pairs)
-    timing["fit_reused"] = fit is not None
-    if fit is None:
-        color_tf = grid_engine.color_normalizer(pieces, box, cols, rows, scan_map)
-        color_tf, calib_used = grid_engine.calibrated_normalizer(color_tf, box, cols, rows, pairs)
-        used, dist, _, flats_ok = grid_engine.fit_pieces(box, cols, rows, pieces, scan_map, color_tf)
-        fit = store_fit(key, grid_engine.FitTable(used, dist, flats_ok), scan_map, pairs, calib_used, color_tf is not None)
-    timing["compare_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
+    fit, grid_fix, grid_checked = ready_fit(box, art_key, cols, rows, photos, pieces, scan_map, pairs, placed, checked,
+                                            timing, reuse=not annotate)
     stage_started = time.perf_counter()
     ranked = grid_engine.rank_cell(fit["table"], grid_engine.missing_cells(cols, rows, scan_map), row * cols + col, pieces,
                                    top_k=top_k, hole=hole)

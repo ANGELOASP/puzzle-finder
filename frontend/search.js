@@ -78,27 +78,31 @@ const Search = (() => {
     else form.append('box_file', grid.artBlob, 'art.jpg');
   }
 
-  let gridFix = null; // correção da grade que veio na busca em andamento
-
   /**
    * Envia as fotos em lotes, um depois do outro.
    * `parts`: acumulador [{ photos, data }]. Ele é preenchido lote a lote, então depois de uma falha (ou de uma
    * parada antecipada) basta chamar de novo com o mesmo array para continuar sem refazer os lotes prontos.
    * `data === null`: lote sem nenhuma peça aproveitável (o servidor respondeu 404).
+   * `background`: preparação sem ninguém esperando; as buscas do usuário passam na frente dela.
    * `stopWhen(parts)`: devolve true para parar antes do fim; o resultado traz as fotos que sobraram em `remaining`.
    */
   async function run(path, photos, buildForm, opts = {}) {
     const parts = opts.parts || [];
+    if (!opts.background) return Prepare.hold(() => runPasses(path, photos, buildForm, opts, parts));
+    return runPasses(path, photos, buildForm, opts, parts);
+  }
+
+  async function runPasses(path, photos, buildForm, opts, parts) {
     for (let pass = 0; ; pass++) {
-      gridFix = null;
+      const found = { fix: null }; // correção da grade que veio nesta busca
       let redo = false;
       let result;
       try {
-        result = await runBatches(path, photos, buildForm, { ...opts, parts });
+        result = await runBatches(path, photos, buildForm, { ...opts, parts, found });
       } finally {
         // Só depois do último lote: todos usam a mesma arte. Espera a arte nova ficar pronta, senão a tela de
         // comparação abriria com o desenho da grade antiga
-        if (gridFix) redo = await adoptGrid(gridFix, parts);
+        if (found.fix) redo = await adoptGrid(found.fix, parts);
       }
       if (!redo || pass >= 2) return result;
     }
@@ -130,7 +134,7 @@ const Search = (() => {
     return stale;
   }
 
-  async function runBatches(path, photos, buildForm, { parts = [], timeoutMs = 120000, errorText, onBatch, onPart, stopWhen } = {}) {
+  async function runBatches(path, photos, buildForm, { parts = [], timeoutMs = 120000, errorText, onBatch, onPart, stopWhen, found = {}, background = false } = {}) {
     if (!parts.searchMetrics) {
       // Preserva o mesmo grupo quando o usuário continua um resultado parcial.
       parts.searchMetrics = {
@@ -155,7 +159,7 @@ const Search = (() => {
       const batchStarted = performance.now();
       const send = async () => {
         const rid = newId();
-        const stop = watchQueue(rid);
+        const stop = background ? () => {} : watchQueue(rid);
         try {
           const response = await fetchWithRetry(`${getApiUrl()}${path}`, {
             method: 'POST', headers: {
@@ -190,7 +194,7 @@ const Search = (() => {
         if (onPart) onPart(parts);
         continue;
       }
-      if (!res.ok) throw new Error(await apiErrorMessage(res, errorText));
+      if (!res.ok) throw Object.assign(new Error(await apiErrorMessage(res, errorText)), { status: res.status });
       const data = await res.json();
       for (const [name, value] of Object.entries(data.timing || {})) {
         if (typeof value === 'number' && Number.isFinite(value)) {
@@ -206,7 +210,7 @@ const Search = (() => {
       });
       if (data.box_key && grid.artBlob === artBlob) grid.artKey = data.box_key;
       if (data.grid_checked && !data.grid_fix && grid.artBlob === artBlob) markGridChecked();
-      if (data.grid_fix) gridFix = { ...data.grid_fix, puzzleId, artBlob };
+      if (data.grid_fix) found.fix = { ...data.grid_fix, puzzleId, artBlob };
       chunk.forEach((p, i) => {
         const info = (data.photos || [])[i];
         if (!info) return;
@@ -219,7 +223,7 @@ const Search = (() => {
       if (rest.length && stopWhen && stopWhen(parts)) return { parts, stopped: true, remaining: rest, skipped };
     }
     if (!parts.some((p) => p.data)) throw lastError || new Error(errorText);
-    if (skipped > 1 || (skipped && photos.length > PHOTOS_PER_REQUEST)) {
+    if (!background && (skipped > 1 || (skipped && photos.length > PHOTOS_PER_REQUEST))) {
       notify(`${skipped} ${skipped === 1 ? 'foto não teve' : 'fotos não tiveram'} peças aproveitáveis e ${skipped === 1 ? 'ficou' : 'ficaram'} de fora.`, 'info', 6000);
     }
     return { parts, stopped: false, remaining: [], skipped };

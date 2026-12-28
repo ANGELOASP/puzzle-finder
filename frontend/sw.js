@@ -1,4 +1,4 @@
-const CACHE_NAME = 'puzzlefinder-v31';
+const CACHE_NAME = 'puzzlefinder-v32';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -7,6 +7,7 @@ const ASSETS_TO_CACHE = [
   '/workspace.js',
   '/camera.js',
   '/search.js',
+  '/prepare.js',
   '/session.js',
   '/learn.js',
   '/shot.js',
