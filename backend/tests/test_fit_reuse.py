@@ -129,3 +129,11 @@ def test_prepared_photos_give_the_same_answers_without_comparing_again(search):
         assert fast["timing"]["fit_reused"] and fast["candidates"] == search(cell, art_key=None)["candidates"]
     fast, slow = located("arte"), located(None)
     assert fast["timing"]["fit_reused"] and not slow["timing"]["fit_reused"] and fast["pieces"] == slow["pieces"]
+
+
+def test_every_answer_tells_when_the_server_started():
+    from fastapi.testclient import TestClient
+    client = TestClient(main.app)
+    answers = [client.get(path, headers={"Origin": "https://app"}) for path in ("/healthz", "/api/queue/x", "/nada")]
+    assert {r.headers["X-Server-Start"] for r in answers} == {main.SERVER_START}
+    assert all("X-Server-Start" in r.headers["access-control-expose-headers"] for r in answers)
