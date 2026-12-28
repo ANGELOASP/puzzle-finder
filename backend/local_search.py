@@ -10,8 +10,12 @@ informações que o mapa da caixa não tem:
    continua de uma peça na outra. Isso dispensa a arte da caixa, cuja cor difere da das fotos (reflexo, tom da
    impressão), que é o maior motivo de erro da busca pela arte.
 
-Para cada peça do banco e cada giro (0/90/180/270): encaixe da silhueta (lados e sobreposição) e continuidade das cores
-ao longo da borda. Tudo só compara a foto do buraco com as peças, sem precisar da arte.
+Quando se sabe a célula do buraco na arte, quem escolhe a peça é a comparação com a arte (grid_engine), e o contorno só
+desempata (outline_weights): em buracos reais a silhueta deixa dezenas de peças quase iguais, e a cor da borda muda mais de
+uma foto para a outra do que de uma peça para a outra.
+
+Sem a arte (search), para cada peça e cada giro (0/90/180/270): encaixe da silhueta (lados e sobreposição) e continuidade
+das cores ao longo da borda.
 """
 import cv2
 import numpy as np
@@ -188,6 +192,49 @@ def shape_iou(ref, piece_mask):
     b = piece_mask > 127
     union = (a | b).sum()
     return float((a & b).sum() / union) if union else 0.0
+
+
+OUTLINE_MIN = 0.70           # se nem a melhor peça cobre isto do contorno, ele foi mal medido e não opina
+OUTLINE_TOL = 0.05           # a peça certa costuma ficar até isto abaixo da que melhor cobre o buraco
+OUTLINE_SOFT = 0.06
+OUTLINE_FLOOR = 0.1          # o contorno nunca elimina uma peça sozinho
+
+
+def outline_ious(ref, pieces):
+    """(nº de peças, 4) sobreposição da silhueta de cada peça com o buraco, em cada giro da foto (0, 90, 180, 270)."""
+    from grid_engine import _body
+    out = np.zeros((len(pieces), 4), np.float32)
+    for i, piece in enumerate(pieces):
+        box = _body(piece) if piece.get("upright") is not None else None
+        if box is None:
+            continue
+        sc = ref.body / box[2]
+        M = np.array([[sc, 0, ref.half - sc * box[0]], [0, sc, ref.half - sc * box[1]]], np.float32)
+        mask = cv2.warpAffine(piece["upright_mask"], M, (ref.size, ref.size), flags=cv2.INTER_NEAREST)
+        out[i] = [shape_iou(ref, np.rot90(mask, -k)) for k in range(4)]
+    return out
+
+
+def outline_weights(ious, turn=None):
+    """
+    Peso (OUTLINE_FLOOR..1) de cada peça em cada giro em relação à ARTE. `turn`: giro horário (graus) que põe a foto do
+    buraco na posição da arte; sem ele vale o melhor giro da peça. None: o contorno não serve.
+    """
+    if not len(ious) or ious.max() < OUTLINE_MIN:
+        return None
+    w = np.maximum(OUTLINE_FLOOR, np.exp(-np.maximum(0, ious.max() - ious - OUTLINE_TOL) / OUTLINE_SOFT))
+    if turn is None:
+        return np.repeat(w.max(1, keepdims=True), 4, axis=1)
+    return np.roll(w, turn // 90, axis=1)   # giro na arte = giro na foto + turn
+
+
+def light_offset(ref, piece, rotation):
+    """Diferença de luz entre a foto do buraco e a da peça, para desenhar uma na outra (None: não deu para medir)."""
+    win = _piece_window(piece, ref)
+    if win is None:
+        return None
+    k = (rotation // 90) % 4
+    return edge_cost.last_offset if edge_cost(ref, *(np.rot90(a, -k).copy() for a in win)) is not None else None
 
 
 SHORTLIST = 48               # peças que passam da silhueta para a comparação de cores

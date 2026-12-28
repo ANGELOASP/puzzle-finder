@@ -857,12 +857,26 @@ async def local_search_endpoint(
     seed_x: Optional[float] = Form(None),
     seed_y: Optional[float] = Form(None),
     top_k: int = Form(5),
+    box_file: Optional[UploadFile] = File(None),
+    box_key: Optional[str] = Form(None),
+    cols: Optional[int] = Form(None),
+    rows: Optional[int] = Form(None),
+    col: Optional[int] = Form(None),
+    row: Optional[int] = Form(None),
+    scan_map: Optional[str] = Form(None),
+    calib: Optional[str] = Form(None),
+    placed: Optional[str] = Form(None),
+    grid_checked: bool = Form(False),
+    turn: Optional[int] = Form(None),
     user_id: Optional[str] = Depends(require_user),
 ):
     """
     Busca local: a foto de perto de UM buraco (com as peças vizinhas em volta) contra as peças soltas das fotos. Mede o
     formato exato do buraco e compara as cores da borda das vizinhas com as da borda de cada peça (ver local_search).
     `seed_x`/`seed_y` (0..1): ponto dentro do buraco; sem eles, o centro da foto.
+    Com a arte e a célula (`box_file`/`box_key`, `cols`, `rows`, `col`, `row`, como em /api/find-cell), a arte escolhe a peça
+    e o contorno do buraco desempata; o giro das candidatas passa a ser em relação à arte (`art_used`). `turn`: giro horário
+    que põe a foto na posição da arte (0/90/180/270), se conhecido (ver /api/hole-shape).
     """
     tables = await read_tables(table_file, table_files, photo_refs)
     hole_bytes = await read_upload(hole_file)
@@ -871,11 +885,46 @@ async def local_search_endpoint(
     if piece_mm is not None and not (3.0 <= piece_mm <= 100.0):
         piece_mm = None
     seed = (seed_x, seed_y) if seed_x is not None and seed_y is not None else None
+    art = None
+    if None not in (cols, rows, col, row) and (box_file is not None or box_key):
+        check_grid(cols, rows)
+        if not (0 <= col < cols and 0 <= row < rows):
+            raise HTTPException(status_code=400, detail="Peça fora da grade.")
+        box_bytes, art_key = await read_art(box_file, box_key)
+        art = dict(box_bytes=box_bytes, art_key=art_key, cols=cols, rows=rows, col=col, row=row, scan_map=scan_map,
+                   pairs=parse_calib(calib, cols, rows), placed=parse_placed(placed, cols, rows), checked=grid_checked,
+                   turn=turn if turn in (0, 90, 180, 270) else None)
     return await run_in_threadpool(heavy(process_local_search), tables, hole_bytes, seed, piece_mm,
-                                   max(1, min(10, top_k)))
+                                   max(1, min(10, top_k)), art)
 
 
-def process_local_search(tables, hole_bytes, seed, piece_mm, top_k):
+def rank_hole_with_art(hole, photos, pieces, top_k, art, timing):
+    """
+    Candidatas ao buraco escolhidas pela arte, com o contorno como desempate. Devolve (candidatas, campos da resposta);
+    cada candidata traz `rotation` (na foto do buraco, para desenhar o encaixe) e `art_rotation`.
+    """
+    cols, rows = art["cols"], art["rows"]
+    fit, grid_fix, checked = ready_fit(img_bytes_to_cv2(art["box_bytes"]), art["art_key"], cols, rows, photos, pieces,
+                                       art["scan_map"], art["pairs"], art["placed"], art["checked"], timing)
+    ref = local_search.HoleReference(hole)
+    ious = local_search.outline_ious(ref, pieces)
+    ranked = grid_engine.rank_cell(fit["table"], grid_engine.missing_cells(cols, rows, art["scan_map"]),
+                                   art["row"] * cols + art["col"], pieces, top_k=top_k,
+                                   outline=local_search.outline_weights(ious, art["turn"]))
+    index = {id(p): i for i, p in enumerate(pieces)}
+    out = []
+    for c in ranked:
+        i = index[id(c["piece"])]
+        on_photo = int(ious[i].argmax()) * 90 if art["turn"] is None else (c["rotation"] - art["turn"]) % 360
+        out.append({"index": i, "rotation": on_photo, "art_rotation": c["rotation"], "score": c["score"],
+                    "shape_ok": c["shape_ok"], "flats_ok": c["flats_ok"], "iou": float(ious[i, on_photo // 90]), "edge": None,
+                    "cost": 1.0 - c["score"], "offset": local_search.light_offset(ref, pieces[i], on_photo)})
+    return out, {"art_used": True, "confident": grid_engine.is_confident(ranked), "box_key": art["art_key"],
+                 "grid_fix": grid_fix, "grid_checked": checked,
+                 "calibration": {"pairs": fit["calib_used"], "color_normalizer_used": fit["color_used"]}}
+
+
+def process_local_search(tables, hole_bytes, seed, piece_mm, top_k, art=None):
     timing = {}
     stage_started = time.perf_counter()
     hole_img = img_bytes_to_cv2(hole_bytes, 1600)
@@ -890,7 +939,11 @@ def process_local_search(tables, hole_bytes, seed, piece_mm, top_k):
     photos, pieces = segment_tables(tables, piece_mm)
     timing["segment_tables_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     stage_started = time.perf_counter()
-    ranked = local_search.search(hole, pieces, top_k=top_k)
+    extra = {}
+    if art is None:
+        ranked = local_search.search(hole, pieces, top_k=top_k)
+    else:
+        ranked, extra = rank_hole_with_art(hole, photos, pieces, top_k, art, timing)
     timing["rank_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     if not ranked:
         raise HTTPException(status_code=404, detail="Nenhuma peça das fotos coube nesse buraco. Confira se o buraco está bem enquadrado.")
@@ -904,11 +957,12 @@ def process_local_search(tables, hole_bytes, seed, piece_mm, top_k):
             "photo": piece["photo"],
             "bbox": bbox,
             "centroid": centroid,
-            "rotation_deg": c["rotation"],
+            "rotation_deg": c.get("art_rotation", c["rotation"]),
             "score": round(c["score"] * 100, 1),
             "shape_ok": c["shape_ok"],
+            "edge_ok": c.get("flats_ok"),
             "overlap": round(c["iou"] * 100, 1),
-            "edge": round(c["edge"], 2),
+            "edge": None if c["edge"] is None else round(c["edge"], 2),
             # Custo da comparação: com mais de um lote de fotos, o app junta os lotes por ele
             "cost": round(c["cost"], 4),
             "thumb_base64": piece_thumb(piece),
@@ -925,6 +979,7 @@ def process_local_search(tables, hole_bytes, seed, piece_mm, top_k):
         "pieces_detected": len(pieces),
         "photos": photos_summary(photos),
         "timing": timing,
+        **extra,
     }
 
 

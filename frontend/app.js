@@ -1854,13 +1854,15 @@ holeGo.addEventListener('click', async () => {
   try {
     if (apiWakeup) await apiWakeup;
     const build = async (chunk) => {
-      const fd = new FormData();
-      Search.appendPhotos(fd, chunk);
+      // Com a arte e a célula, a arte escolhe a peça e o contorno do buraco desempata
+      const fd = buildGridForm(chunk);
+      fd.append('col', cell.col);
+      fd.append('row', cell.row);
+      if (hole.turn !== null) fd.append('turn', String(hole.turn));
       fd.append('hole_file', crop.blob, 'hole.jpg');
       fd.append('seed_x', String(crop.seed.x));
       fd.append('seed_y', String(crop.seed.y));
       fd.append('top_k', '5');
-      if (currentPuzzle.width_cm > 0) fd.append('piece_mm', String((currentPuzzle.width_cm * 10) / currentPuzzle.cols));
       return fd;
     };
     const parts = [];

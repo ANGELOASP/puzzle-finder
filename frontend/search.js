@@ -314,6 +314,7 @@ const Search = (() => {
   function mergeLocal(parts) {
     const ok = okParts(parts);
     if (!ok.length) return null;
+    if (ok.every((p) => p.data.art_used)) return mergeFindCell(parts); // escolhidas pela arte: a mesma nota da busca normal
     const all = [];
     for (const part of ok) {
       for (const c of part.data.candidates) all.push({ ...c, photo: localToGlobal(part, c.photo) });
