@@ -5,8 +5,8 @@ Separar as peças de uma foto é o passo mais caro de uma busca (cerca de 3/4 do
 da foto e do tamanho da peça. Como o usuário repete a busca com as mesmas fotos (uma vez por peça que procura),
 guardar o resultado evita separar de novo e também reenviar a foto: o app manda só a chave dela.
 
-A memória do plano gratuito é pequena (512 MB), então cada foto é guardada comprimida (recortes em WebP, máscaras
-em PNG; cerca de 0,9 MB por foto de ~60 peças) e o cache respeita o limite PHOTO_CACHE_MB.
+A memória do plano gratuito é pequena (512 MB), então cada foto é guardada comprimida (recortes em JPEG, máscaras
+em PNG; cerca de 0,8 MB por foto de ~60 peças) e o cache respeita o limite PHOTO_CACHE_MB.
 
 Descarte: ao encher, só saem as fotos paradas há mais de STALE_SECONDS; se ainda assim não couber, a foto nova deixa de
 ser guardada. (Descartar sempre a mais antiga seria pior: as buscas percorrem as fotos em sequência e, com mais fotos
@@ -30,11 +30,13 @@ from paper import TablePhoto
 
 CACHE_MB = float(os.environ.get("PHOTO_CACHE_MB", "40"))
 STALE_SECONDS = float(os.environ.get("PHOTO_CACHE_STALE_S", "600"))
-IMAGE_QUALITY = 90
-_IMAGES = ("crop", "upright")        # BGR: WebP (metade do JPEG com a mesma qualidade)
+IMAGE_QUALITY = 95
+_IMAGES = ("crop", "upright")        # BGR: JPEG (o WebP era 25x mais lento de gravar e, no tamanho usado, menos fiel)
 _MASKS = ("mask", "upright_mask")    # 0/255: PNG sem perda
 # O contorno só serve ao modo antigo (find-piece com foto do encaixe), que nunca lê o cache
 _SKIP = ("photo", "contour")
+# Recorte antes de endireitar: as buscas só usam o endireitado, então ele só é guardado quando não há o outro
+_RAW = ("crop", "mask")
 
 
 def photo_key(data, piece_mm, max_side):
@@ -72,15 +74,12 @@ def pack(photo, pieces, key):
     for p in pieces:
         d = {}
         for k, v in p.items():
-            if k in _SKIP:
+            if k in _SKIP or k in _RAW and p.get("upright") is not None:
                 continue  # o índice da foto vale só dentro de uma requisição
             if v is None:
                 d[k] = ("raw", None)
             elif k in _IMAGES:
-                ok, enc = cv2.imencode(".webp", v, [cv2.IMWRITE_WEBP_QUALITY, IMAGE_QUALITY])
-                if not ok:  # build do OpenCV sem WebP
-                    enc = cv2.imencode(".jpg", v, [cv2.IMWRITE_JPEG_QUALITY, 95])[1]
-                d[k] = ("img", enc.tobytes())
+                d[k] = ("img", cv2.imencode(".jpg", v, [cv2.IMWRITE_JPEG_QUALITY, IMAGE_QUALITY])[1].tobytes())
             elif k in _MASKS:
                 d[k] = ("png", cv2.imencode(".png", v, [cv2.IMWRITE_PNG_COMPRESSION, 1])[1].tobytes())
             elif isinstance(v, np.ndarray):

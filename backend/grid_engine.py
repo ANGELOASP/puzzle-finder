@@ -518,8 +518,9 @@ def color_normalizer(pieces, box_rect, cols, rows, scan_map=None):
     piece_px = []
     rng = np.random.default_rng(0)
     for p in pieces:
-        lab = cv2.cvtColor(p["crop"], cv2.COLOR_BGR2LAB).reshape(-1, 3)
-        px = lab[(p["mask"] > 127).ravel()]
+        # O recorte endireitado é o que o cache guarda (piece_cache); o outro só existe quando não deu para endireitar
+        img, mask = (p["upright"], p["upright_mask"]) if p.get("upright") is not None else (p["crop"], p["mask"])
+        px = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).reshape(-1, 3)[(mask > 127).ravel()]
         if len(px):
             piece_px.append(px[rng.choice(len(px), min(len(px), 400), replace=False)])
     if not piece_px:
