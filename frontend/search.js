@@ -87,14 +87,47 @@ const Search = (() => {
    * `data === null`: lote sem nenhuma peça aproveitável (o servidor respondeu 404).
    * `stopWhen(parts)`: devolve true para parar antes do fim; o resultado traz as fotos que sobraram em `remaining`.
    */
-  async function run(...args) {
-    gridFix = null;
-    try {
-      return await runBatches(...args);
-    } finally {
-      // Só depois do último lote: todos usam a mesma arte. Sem esperar: o resultado já veio na grade certa
-      if (gridFix) applyGridFix(gridFix).catch((err) => console.warn('Ajuste da grade falhou', err));
+  async function run(path, photos, buildForm, opts = {}) {
+    const parts = opts.parts || [];
+    for (let pass = 0; ; pass++) {
+      gridFix = null;
+      let redo = false;
+      let result;
+      try {
+        result = await runBatches(path, photos, buildForm, { ...opts, parts });
+      } finally {
+        // Só depois do último lote: todos usam a mesma arte. Espera a arte nova ficar pronta, senão a tela de
+        // comparação abriria com o desenho da grade antiga
+        if (gridFix) redo = await adoptGrid(gridFix, parts);
+      }
+      if (!redo || pass >= 2) return result;
     }
+  }
+
+  // Este lote já foi comparado na grade nova? (o servidor manda a mesma correção em todos os lotes feitos com ela)
+  const onGrid = (part, fix) => !part.data
+    || Boolean(part.data.grid_fix) && JSON.stringify(part.data.grid_fix.corners) === JSON.stringify(fix.corners);
+
+  // Tira de `parts`, no próprio array, os lotes comparados na grade antiga. Devolve quantos saíram
+  function dropOldGrid(parts, fix) {
+    const keep = parts.filter((part) => onGrid(part, fix));
+    const dropped = parts.length - keep.length;
+    if (dropped) parts.splice(0, parts.length, ...keep);
+    return dropped;
+  }
+
+  // Passa a usar a grade nova. Devolve true quando algum lote precisa ser comparado de novo
+  async function adoptGrid(fix, parts) {
+    try {
+      if (!(await applyGridFix(fix))) return false;
+    } catch (err) {
+      console.warn('Ajuste da grade falhou', err);
+      return false;
+    }
+    const stale = dropOldGrid(parts, fix) > 0;
+    Workspace.gridChanged(fix);
+    Multi.gridChanged();
+    return stale;
   }
 
   async function runBatches(path, photos, buildForm, { parts = [], timeoutMs = 120000, errorText, onBatch, onPart, stopWhen } = {}) {
@@ -375,5 +408,5 @@ const Search = (() => {
     return true;
   }
 
-  return { run, count, expected, appendPhotos, appendArt, mergeLocal, mergeFindCell, mergeFindPiece, mergeLocate, newPhoto, updateDone, idxOf };
+  return { dropOldGrid, run, count, expected, appendPhotos, appendArt, mergeLocal, mergeFindCell, mergeFindPiece, mergeLocate, newPhoto, updateDone, idxOf };
 })();
