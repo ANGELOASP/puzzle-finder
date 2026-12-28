@@ -187,7 +187,7 @@
     #shotDialog[open] { animation: none; }
     .shot-box { width: 36%; aspect-ratio: 1; border: 2px dashed rgb(255 255 255 / .75); border-radius: .75rem; box-shadow: 0 0 0 9999px rgb(0 0 0 / .18); }
     #shotGuide[data-guide="pieces"] .shot-box, #shotGuide[data-guide="board"] .shot-box { width: calc(100% - 1.5rem); height: calc(100% - 1.5rem); aspect-ratio: auto; box-shadow: none; border-color: rgb(255 255 255 / .45); }
-    #cmpFit { width: 100%; height: 100%; object-fit: contain; display: block; }
+    #cmpFit { width: 100%; height: 100%; object-fit: contain; }
     #countDialog { width: 100%; height: 100%; max-width: 100%; max-height: 100%; margin: 0; }
     @media (min-width: 768px) { #countDialog { width: 46rem; height: auto; max-height: 94vh; margin: auto; border-radius: 1.25rem; box-shadow: 0 0 0 1px rgb(30 41 59), 0 30px 80px -20px #000; } }
     #compareDialog { width: 100%; height: 100%; max-width: 100%; max-height: 100%; margin: 0; }
@@ -495,7 +495,7 @@
 
 
       <!-- Buraco → peça -->
-      <div id="panelFind" role="tabpanel" aria-labelledby="tabFind" class="mt-3 grid gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] md:items-start">
+      <div id="panelFind" role="tabpanel" aria-labelledby="tabFind" class="mt-3 grid gap-3 grid-cols-[minmax(0,1fr)] md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] md:items-start">
         <div class="panel">
           <div class="flex flex-wrap items-end gap-3">
             <div>
@@ -1183,15 +1183,16 @@
       <div class="flex-1 overflow-y-auto px-4 py-4 flex flex-col gap-4">
         <div class="grid grid-cols-2 gap-3">
           <figure class="flex flex-col gap-1.5">
-            <div class="cmp-frame"><canvas id="cmpArt" width="360" height="360" aria-label="Arte da caixa em volta da célula"></canvas><img id="cmpFit" class="hidden" alt="Foto do buraco com a peça encaixada"></div>
+            <div class="cmp-frame"><canvas id="cmpArt" width="360" height="360" aria-label="Arte da caixa em volta da célula"></canvas></div>
             <figcaption class="text-xs text-slate-400 text-center"><span id="cmpArtLabel" class="font-semibold text-slate-200">Na caixa</span> · <span id="cmpArtCap"></span></figcaption>
           </figure>
           <figure class="flex flex-col gap-1.5">
-            <div class="cmp-frame"><img id="cmpPiece" alt="Peça encontrada na foto, já girada como deve encaixar"></div>
-            <figcaption class="text-xs text-slate-400 text-center"><span class="font-semibold text-slate-200">Na foto</span> · <span id="cmpPieceCap"></span></figcaption>
+            <div class="cmp-frame"><img id="cmpPiece" alt="Peça encontrada na foto, já girada como deve encaixar"><img id="cmpFit" class="hidden" alt="Foto do buraco com a peça encaixada"></div>
+            <figcaption class="text-xs text-slate-400 text-center"><span id="cmpPieceLabel" class="font-semibold text-slate-200">Na foto</span> · <span id="cmpPieceCap"></span></figcaption>
           </figure>
         </div>
         <div class="flex items-center gap-3 p-3 rounded-xl bg-slate-900 ring-1 ring-inset ring-slate-800">
+          <div id="cmpPieceSmallBox" class="cmp-frame w-14 shrink-0 hidden"><img id="cmpPieceSmall" alt="Peça encontrada, já girada como deve encaixar"></div>
           <svg class="icon text-emerald-300"><use href="#i-rotate"/></svg>
           <p id="cmpRotation" class="font-bold text-base leading-tight flex-1"></p>
           <span id="cmpBadge" class="chip"></span>

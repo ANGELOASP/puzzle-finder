@@ -1580,7 +1580,8 @@ const holeRetake = document.getElementById('holeRetake');
 const holeInput = document.getElementById('holeInput');
 // Vista da foto: recorte de largura `w` (em pixels da foto) centrado em (cx, cy), no formato 4:3 da tela.
 // O que aparece na tela é o que vai para a busca: amplie até o buraco ocupar cerca de 1/3 da imagem.
-const hole = { ring: [], bmp: null, seed: null, view: { cx: 0, cy: 0, w: 1 }, busy: false };
+// `turn`: giro horário que põe a foto na posição da arte (medido pelas peças vizinhas), ou null sem certeza
+const hole = { ring: [], turn: null, bmp: null, seed: null, view: { cx: 0, cy: 0, w: 1 }, busy: false };
 const HOLE_VIEW_W = 800, HOLE_VIEW_H = 600;
 
 function holeFullW() { return Math.max(hole.bmp.width, (hole.bmp.height * 4) / 3); }
@@ -1659,6 +1660,7 @@ let holeScanId = 0;
 // `tries`: quantas vezes pode aproximar e medir de novo quando o buraco não aparece bem na vista
 async function scanHole(tries) {
   const id = ++holeScanId;
+  hole.turn = null;
   const box = document.getElementById('holeShapeBox');
   const crop = await holeCrop();
   if (!crop || !hole.seed) return;
@@ -1697,6 +1699,7 @@ async function scanHole(tries) {
     if (id !== holeScanId) return;
     if (d.box_key) grid.artKey = d.box_key;
     hole.ring = (d.ring && d.ring.pairs) || [];
+    hole.turn = hole.ring.length ? d.ring.rotation : null;
     const [x0, y0, x1, y1] = d.box;
     const bw = x1 - x0;
     if (tries > 0 && bw < 0.2) {
@@ -1873,7 +1876,7 @@ holeGo.addEventListener('click', async () => {
     if (hole.ring && hole.ring.length) { Workspace.addRing(hole.ring, cell); hole.ring = []; }
     hole.busy = false;
     holeDialog.close();
-    Workspace.openFindResults(data, cell, { mode: 'hole' });
+    Workspace.openFindResults(data, cell, { mode: 'hole', turn: hole.turn });
     if (navigator.vibrate) navigator.vibrate([80, 50, 80]);
   } catch (err) {
     setHoleBusy('');
