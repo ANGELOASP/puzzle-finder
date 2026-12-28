@@ -326,6 +326,7 @@ def _sides_and_box(mask):
     box = [xs.mean() - half, ys.mean() - half, xs.mean() + half, ys.mean() + half]  # x0, y0, x1, y1
     fallback = (float(xs.mean()), float(ys.mean()), float(2 * half))
     shapes = None
+    profiles = {side: _side_profile(m, side) for side in SIDES}
     for _ in range(3):
         cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
         body = min(box[2] - box[0], box[3] - box[1])
@@ -333,7 +334,7 @@ def _sides_and_box(mask):
             return None, fallback
         shapes, corner_ext = {}, {}
         for side in SIDES:
-            out, inn, corner = _side_extent(m, side, cx, cy, body)
+            out, inn, corner = _side_extent(profiles[side], m.shape, side, cx, cy, body)
             if out is None or corner is None:
                 return None, fallback
             # Aba: algum ponto do meio sai bem além do corpo; encaixe: algum ponto entra bem nele
@@ -350,31 +351,38 @@ def _sides_and_box(mask):
     return shapes, (float(cx), float(cy), float(((box[2] - box[0]) + (box[3] - box[1])) / 2))
 
 
-def _side_extent(m, side, cx, cy, body):
-    """Distância do centro até a silhueta na direção de `side`: maior e menor no meio do lado, mediana perto dos cantos."""
-    h, w = m.shape
-    # Vira a máscara para que `side` seja o de cima
-    if side == "top":
-        mm, ax, ay = m, cx, cy
-    elif side == "bottom":
-        mm, ax, ay = m[::-1], cx, h - 1 - cy
-    elif side == "left":
-        mm, ax, ay = m.T, cy, cx
-    else:
-        mm, ax, ay = m[:, ::-1].T, cy, w - 1 - cx
-    first = np.where(mm.any(0), mm.argmax(0), -1)  # 1ª linha com silhueta em cada coluna
+def _side_profile(m, side):
+    """1ª linha com silhueta em cada coluna (−1: nenhuma), com a máscara virada para que `side` seja o de cima."""
+    mm = m if side == "top" else m[::-1] if side == "bottom" else m.T if side == "left" else m[:, ::-1].T
+    first = mm.argmax(0)
+    first[~mm[first, np.arange(len(first))]] = -1
+    return first.tolist()
 
-    def extents(lo, hi, n):
-        cols = [int(round(ax + f * body)) for f in np.linspace(lo, hi, n)]
-        return [ay - first[c] for c in cols if 0 <= c < len(first) and first[c] >= 0]
 
-    mid = extents(-SIDE_MID_BAND, SIDE_MID_BAND, 11)
-    corners = extents(-SIDE_CORNER_BAND[1], -SIDE_CORNER_BAND[0], 5) + extents(SIDE_CORNER_BAND[0], SIDE_CORNER_BAND[1], 5)
+# Pontos medidos em cada lado, em frações do corpo: o meio (aba ou encaixe) e perto dos dois cantos
+SIDE_MID_POINTS = np.linspace(-SIDE_MID_BAND, SIDE_MID_BAND, 11).tolist()
+SIDE_CORNER_POINTS = [*np.linspace(-SIDE_CORNER_BAND[1], -SIDE_CORNER_BAND[0], 5).tolist(),
+                      *np.linspace(SIDE_CORNER_BAND[0], SIDE_CORNER_BAND[1], 5).tolist()]
+
+
+def _side_extent(first, shape, side, cx, cy, body):
+    """
+    Distância do centro até a silhueta na direção de `side`: maior e menor no meio do lado, mediana perto dos cantos.
+    `first`: ver _side_profile.
+    """
+    h, w = shape
+    ax, ay = {"top": (cx, cy), "bottom": (cx, h - 1 - cy), "left": (cy, cx), "right": (cy, w - 1 - cx)}[side]
+
+    def extents(points):
+        cols = [round(float(ax + f * body)) for f in points]
+        return sorted(ay - first[c] for c in cols if 0 <= c < len(first) and first[c] >= 0)
+
+    mid, corners = extents(SIDE_MID_POINTS), extents(SIDE_CORNER_POINTS)
     if len(mid) < 3 or len(corners) < 3:
         return None, None, None
+    half = len(corners) // 2
     # 2º maior/menor: um pixel solto não vira aba
-    mid = np.sort(mid)
-    return float(mid[-2]), float(mid[1]), float(np.median(corners))
+    return float(mid[-2]), float(mid[1]), float(corners[half] if len(corners) % 2 else (corners[half - 1] + corners[half]) / 2)
 
 
 def hole_shapes(board_rect, cols, rows, margin, col, row, flats=None):
@@ -417,7 +425,7 @@ def hole_shapes(board_rect, cols, rows, margin, col, row, flats=None):
         return None
     out = {}
     for side in SIDES:
-        res = _side_extent(hole, side, cx, cy, cw)
+        res = _side_extent(_side_profile(hole, side), hole.shape, side, cx, cy, cw)
         outer, inner, corner = res
         if corner is None:
             out[side] = None
@@ -524,7 +532,7 @@ def color_normalizer(pieces, box_rect, cols, rows, scan_map=None):
         art_px = art[sel]
     else:
         art_px = art.reshape(-1, 3)
-    art_px = art_px[rng.choice(len(art_px), min(len(art_px), 200000), replace=False)]
+    art_px = art_px[::max(1, len(art_px) // 200000)]  # amostra regular: sortear entre milhões de pontos demorava
     return ColorNormalizer(np.concatenate(piece_px).astype(np.float64), art_px.astype(np.float64), len(piece_px))
 
 
@@ -548,8 +556,9 @@ FIT_FORGIVE = np.array([0.9, 0.5, 0.5], np.float32)
 FIT_FLAT_PENALTY = 8.0
 # A distância exata (média do |ΔLab|) só é calculada para as células mais próximas de cada peça; as outras ficam com a RMS
 FIT_SHORTLIST = 50
+FIT_SHORTLIST_ROUNDS = 10  # nas rodadas de calibração, que só usam os pares mais seguros
 # Calibração automática: em cada rodada, a fração mais segura dos pares peça ↔ célula ensina a luz de cada foto
-FIT_ROUNDS = (0.5, 0.6, 0.7)
+FIT_ROUNDS = (0.5, 0.7)
 FIT_MIN_PAIRS = 4
 # Nota: 0,5 quando a peça combina com esta célula FIT_MID pior que com as células de que mais gosta
 FIT_MID = 0.5
@@ -575,10 +584,30 @@ def _fit_cells(box_rect, cols, rows):
     return out
 
 
+def _once(piece, name, compute):
+    """
+    Medida da peça que várias etapas da mesma busca usam: calcula na 1ª vez e guarda na própria peça, junto da máscara
+    de que ela veio (peça copiada com outra máscara mede de novo).
+    """
+    mask = piece.get("upright_mask")
+    known = piece.get(name)
+    if known is None or known[0] is not mask:
+        known = piece[name] = (mask, compute(piece))
+    return known[1]
+
+
+def _body(piece):
+    return _once(piece, "_body", lambda p: body_box(p.get("upright_mask")))
+
+
 def _fit_piece(piece):
     """Janela da peça endireitada, centrada no corpo: (Lab G×G×3 sem correção de cor, peso G×G) ou None."""
+    return _once(piece, "_fit", _measure_fit)
+
+
+def _measure_fit(piece):
     up, m = piece.get("upright"), piece.get("upright_mask")
-    box = body_box(m) if up is not None else None
+    box = _body(piece) if up is not None else None
     if box is None:
         return None
     cx, cy, side = box
@@ -608,10 +637,16 @@ def _fit_distances(labs, weights, cells, penalty, exact=True):
     flat_w = w.reshape(n * 4, -1)
     sq = ((wd * dk).sum((2, 3))[..., None] - 2 * (wd.reshape(n * 4, -1) @ C.reshape(m, -1).T).reshape(n, 4, m)
           + (flat_w @ (C ** 2).sum(-1).T).reshape(n, 4, m))
-    mean_diff = np.stack([flat_w @ C[..., ch].T for ch in range(3)], -1).reshape(n, 4, m, 3) - wd.sum(2)[:, :, None]
-    sq -= ((2 * FIT_FORGIVE - FIT_FORGIVE ** 2) * mean_diff ** 2).sum(-1)
-    dist = np.sqrt(np.maximum(sq, 0)) + penalty
-    keep = min(FIT_SHORTLIST, m)
+    mean = wd.sum(2)
+    for ch in range(3):  # canal a canal, no mesmo bloco de memória
+        diff = (flat_w @ C[..., ch].T).reshape(n, 4, m)
+        diff -= mean[..., ch:ch + 1]
+        diff *= diff
+        diff *= 2 * FIT_FORGIVE[ch] - FIT_FORGIVE[ch] ** 2
+        sq -= diff
+    dist = np.sqrt(np.maximum(sq, 0, out=sq), out=sq)
+    dist += penalty
+    keep = min(FIT_SHORTLIST if exact else FIT_SHORTLIST_ROUNDS, m)
     for i in range(n):
         best = dist[i].min(0)
         near = np.argpartition(best, keep - 1)[:keep]
@@ -710,9 +745,10 @@ def fit_pieces(box_rect, cols, rows, pieces, scan_map=None, color_tf=None):
     places = np.array([pieces[i].get("centroid", (0, 0)) for i in used], np.float32)
     places = (places - places.mean(0)) / np.maximum(places.std(0), 1.0)
     labs = base
+    free, every = cells[idx], np.arange(len(idx))  # a calibração só olha as células possíveis
     for share in FIT_ROUNDS:
-        dist = _fit_distances(labs, weights, cells, penalty, exact=False)
-        labs = _photo_light(raw, base, weights, dist, cells, idx, photos, places, share)
+        dist = _fit_distances(labs, weights, free, penalty[..., idx], exact=False)
+        labs = _photo_light(raw, base, weights, dist, free, every, photos, places, share)
     dist = _fit_distances(labs, weights, cells, penalty)
     return used, dist, idx, flats_ok
 
@@ -743,7 +779,7 @@ def _free_spots(box_rect, cols, rows, pieces):
     px = FIT_GRID / FIT_WIN
     ch, cw = lab.shape[0] / rows, lab.shape[1] / cols
     small = cv2.resize(lab, (round(cols * px * 2 * cw / (cw + ch)), round(rows * px * 2 * ch / (cw + ch))),
-                       interpolation=cv2.INTER_AREA).astype(np.float32)
+                       interpolation=cv2.INTER_AREA).astype(np.float32) - 128  # perto de zero: a variância não perde precisão
     sh, sw = small.shape[:2]
     pad = round(FIT_GRID / 2 + (ALIGN_PAD - 0.5) * px)
     small = cv2.copyMakeBorder(small, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
@@ -762,10 +798,11 @@ def _free_spots(box_rect, cols, rows, pieces):
     for y in range(ny):
         total = 0
         for c in range(3):  # correlação só dentro da peça, canal a canal: não depende da luz nem do contraste da foto
-            win = windows[y, :, c].reshape(nx, -1)
-            win = win - win.mean(1, keepdims=True)
-            var = np.maximum(w @ (win * win).T - (w @ win.T) ** 2, 0)
-            total = total + (t[..., c] @ win.T) / sd[:, c:c + 1] / (np.sqrt(var) + 1.5)
+            win = windows[y, :, c].reshape(nx, -1).T
+            var = w @ (win * win)
+            mean = w @ win
+            var -= mean * mean
+            total = total + (t[..., c] @ win) / (sd[:, c:c + 1] * (np.sqrt(np.maximum(var, 0, out=var), out=var) + 1.5))
         sim[:, y] = total / 3
     sim = sim.reshape(len(fits), 4, ny, nx)
     near = max(1, int(0.7 * px / ALIGN_STEP))
@@ -847,7 +884,7 @@ def _sharpest_first(pieces):
     """
     photos = {}
     for i in np.random.default_rng(0).permutation(len(pieces)):
-        box = body_box(pieces[i]["upright_mask"]) if pieces[i].get("upright") is not None else None
+        box = _body(pieces[i]) if pieces[i].get("upright") is not None else None
         if box is not None:
             photos.setdefault(pieces[i].get("photo", 0), []).append((pieces[i], box[2]))
     size = {photo: float(np.median([side for _, side in found])) for photo, found in photos.items()}
@@ -1051,7 +1088,7 @@ def _rev_piece_desc(piece, color_tf=None):
     up, m = piece.get("upright"), piece.get("upright_mask")
     if up is None or m is None:
         return None
-    box = body_box(m)
+    box = _body(piece)
     if box is None:
         return None
     cx, cy, side = box

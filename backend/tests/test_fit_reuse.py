@@ -97,3 +97,18 @@ def test_photos_that_could_not_measure_the_grid_are_not_tried_again(monkeypatch)
 def test_confirmed_cells_are_read_from_the_form():
     assert main.parse_placed("0:90,29:270,30:0,x:90,3:45,-1:0,5", COLS, ROWS) == {0: 90, 29: 270}
     assert main.parse_placed(None, COLS, ROWS) == {}
+
+
+def test_checked_grid_is_not_measured_again(monkeypatch):
+    calls = []
+    grid = {"corners": [[0, 0], [1, 0], [1, 1], [0, 1]], "moved": False, "sure": True, "pieces": 20}
+    monkeypatch.setattr(main.grid_engine, "align_grid", lambda *a: calls.append(1) or grid)
+    main._grids.clear()
+    # a 1ª busca mede e avisa o app; com o aviso de volta, as próximas (mesmo depois de um reinício) não medem
+    assert main.aligned_art("arte", "k", COLS, ROWS, [], None, ["a"]) == ("arte", None, True)
+    main._grids.clear()
+    assert main.aligned_art("arte", "k", COLS, ROWS, [], None, ["b"], checked=True) == ("arte", None, True)
+    assert len(calls) == 1
+    grid["sure"] = False  # numeração no palpite: continua sendo medida
+    assert main.aligned_art("arte", "k2", COLS, ROWS, [], None, ["a"])[2] is False
+    main._grids.clear()
