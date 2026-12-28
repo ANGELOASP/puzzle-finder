@@ -375,22 +375,32 @@ def parse_calib(calib, cols, rows):
     return out
 
 
+def parse_placed(placed, cols, rows):
+    """Casas já confirmadas, "célula:giro" separadas por vírgula → {célula: giro}; entradas inválidas são ignoradas."""
+    out = {}
+    for item in (placed or "").split(",")[:cols * rows]:
+        cell, _, turn = item.partition(":")
+        if cell.isdecimal() and int(cell) < cols * rows and turn in ("0", "90", "180", "270"):
+            out[int(cell)] = int(turn)
+    return out
+
+
 # Grade já medida de cada arte (ver grid_engine.align_grid): os lotes da mesma busca usam a mesma, sem medir de novo
 ALIGN_TRIES = 4
 _grids = OrderedDict()
 
 
-def aligned_art(box, art_key, cols, rows, pieces, pairs, photo_keys=None):
+def aligned_art(box, art_key, cols, rows, pieces, pairs, photo_keys=None, placed=None):
     """
     (arte na grade real, correção para o app ou None). Os cantos que o usuário marcou raramente batem com as peças; o app
     recebe os cantos corrigidos e passa a usá-los no mapa e nos recortes também. `photo_keys`: fotos deste lote; as que
     já não serviram para medir a grade não são tentadas de novo.
     """
-    key = (art_key, cols, rows, bool(pairs))
+    key = (art_key, cols, rows, bool(pairs), bool(placed))
     known = _grids.get(key)
     tried = known["tried"] if known else []
     if known is None or known["grid"] is None and len(tried) < ALIGN_TRIES and (photo_keys is None or photo_keys not in tried):
-        known = {"grid": grid_engine.align_grid(box, cols, rows, pieces, pairs), "tried": tried + [photo_keys]}
+        known = {"grid": grid_engine.align_grid(box, cols, rows, pieces, pairs, placed), "tried": tried + [photo_keys]}
         if art_key:
             _grids[key] = known
             while len(_grids) > 16:
@@ -613,6 +623,7 @@ async def locate_pieces(
     piece_mm: Optional[float] = Form(None),
     top_k: int = Form(5),
     calib: Optional[str] = Form(None),
+    placed: Optional[str] = Form(None),
     photo_refs: Optional[str] = Form(None),
     user_id: Optional[str] = Depends(require_user),
 ):
@@ -627,14 +638,15 @@ async def locate_pieces(
         piece_mm = None
     pairs = parse_calib(calib, cols, rows)
     result = await run_in_threadpool(heavy(process_locate_pieces), tables, box_bytes, cols, rows, scan_map, piece_mm,
-                                     max(1, min(10, top_k)), pairs, art_key)
+                                     max(1, min(10, top_k)), pairs, art_key, parse_placed(placed, cols, rows))
     result["box_key"] = art_key
     return result
 
-def process_locate_pieces(tables, box_bytes, cols, rows, scan_map, piece_mm, top_k, pairs=None, art_key=None):
+def process_locate_pieces(tables, box_bytes, cols, rows, scan_map, piece_mm, top_k, pairs=None, art_key=None,
+                          placed=None):
     box = img_bytes_to_cv2(box_bytes)
     photos, pieces = segment_tables(tables, piece_mm)
-    box, grid_fix = aligned_art(box, art_key, cols, rows, pieces, pairs, [p.key for p in photos])
+    box, grid_fix = aligned_art(box, art_key, cols, rows, pieces, pairs, [p.key for p in photos], placed)
     color_tf = grid_engine.color_normalizer(pieces, box, cols, rows, scan_map)
     color_tf, calib_used = grid_engine.calibrated_normalizer(color_tf, box, cols, rows, pairs)
     key = fit_key(art_key, cols, rows, grid_fix, photos)
@@ -861,6 +873,7 @@ async def find_cell(
     scan_map: Optional[str] = Form(None),
     piece_mm: Optional[float] = Form(None),
     calib: Optional[str] = Form(None),
+    placed: Optional[str] = Form(None),
     photo_refs: Optional[str] = Form(None),
     user_id: Optional[str] = Depends(require_user),
 ):
@@ -884,12 +897,13 @@ async def find_cell(
         piece_mm = None
     pairs = parse_calib(calib, cols, rows)
     result = await run_in_threadpool(heavy(process_find_cell), tables, box_bytes, cols, rows, col, row,
-                                     max(1, min(10, top_k)), annotate, hole_bytes, scan_map, piece_mm, pairs, art_key)
+                                     max(1, min(10, top_k)), annotate, hole_bytes, scan_map, piece_mm, pairs, art_key,
+                                     parse_placed(placed, cols, rows))
     result["box_key"] = art_key
     return result
 
 def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
-                      hole_bytes=None, scan_map=None, piece_mm=None, pairs=None, art_key=None):
+                      hole_bytes=None, scan_map=None, piece_mm=None, pairs=None, art_key=None, placed=None):
     timing = {}
     stage_started = time.perf_counter()
     box = img_bytes_to_cv2(box_bytes)
@@ -904,7 +918,7 @@ def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
                                        flats=grid_engine.expected_flats(cols, rows, col, row))
     timing["hole_shape_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     stage_started = time.perf_counter()
-    box, grid_fix = aligned_art(box, art_key, cols, rows, pieces, pairs, [p.key for p in photos])
+    box, grid_fix = aligned_art(box, art_key, cols, rows, pieces, pairs, [p.key for p in photos], placed)
     timing["align_grid_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     stage_started = time.perf_counter()
     # Com `annotate` as peças vêm da foto inteira, não do cache, e a comparação guardada pode ser de outra separação

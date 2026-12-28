@@ -92,3 +92,8 @@ def test_photos_that_could_not_measure_the_grid_are_not_tried_again(monkeypatch)
     for keys in (["a"], ["a"], ["b"], ["a"], ["b"]):
         main.aligned_art(None, "arte", COLS, ROWS, [], None, keys)
     assert len(calls) == 2
+
+
+def test_confirmed_cells_are_read_from_the_form():
+    assert main.parse_placed("0:90,29:270,30:0,x:90,3:45,-1:0,5", COLS, ROWS) == {0: 90, 29: 270}
+    assert main.parse_placed(None, COLS, ROWS) == {}

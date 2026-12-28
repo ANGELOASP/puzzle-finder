@@ -234,6 +234,7 @@ let currentUser = null;
 let puzzles = [];
 let currentPuzzle = null;
 let currentFoundCount = 0;
+let foundCells = new Map(); // casas confirmadas (célula → giro): o servidor descobre com elas qual é a 1ª coluna da grade
 
 const puzzleSelect = document.getElementById('puzzleSelect');
 const btnNewPuzzle = document.getElementById('btnNewPuzzle');
@@ -663,12 +664,13 @@ async function onPuzzleSelected(puzzle) {
   show(puzzleProgressContainer);
   puzzleProgressName.textContent = puzzle.name;
   currentFoundCount = 0;
+  foundCells = new Map();
   updateProgressBar();
 
   const [countResult, imageResult] = await Promise.allSettled([
     supabaseClient
       .from('found_pieces')
-      .select('*', { count: 'exact', head: true })
+      .select('*', { count: 'exact' })
       .eq('puzzle_id', puzzle.id),
     downloadBoxImage(puzzle),
   ]);
@@ -678,6 +680,9 @@ async function onPuzzleSelected(puzzle) {
 
   if (countResult.status === 'fulfilled') {
     currentFoundCount = countResult.value.count || 0;
+    for (const f of countResult.value.data || []) {
+      if (Number.isInteger(f.cell_index)) foundCells.set(f.cell_index, f.rotation_deg || 0);
+    }
     updateProgressBar();
   }
 
@@ -1347,6 +1352,7 @@ async function buildFindCellForm(tableItems, { annotate = true } = {}) {
   // Peças já confirmadas neste quebra-cabeça: o servidor aprende com elas a diferença de cor
   const calib = Workspace.calibPayload();
   if (calib.length) formData.append('calib', JSON.stringify(calib));
+  if (foundCells.size) formData.append('placed', [...foundCells].map(([cell, turn]) => `${cell}:${turn}`).join(','));
   try {
     const hole = await holeBlob();
     if (hole) formData.append('hole_file', hole, 'hole.jpg');
@@ -1878,6 +1884,7 @@ async function registerFound({ cell = null, rotation = 0, shapeSimilarity = null
   if (cell) record.cell_index = cell.row * currentPuzzle.cols + cell.col;
   const { error } = await supabaseClient.from('found_pieces').insert([record]);
   if (error) throw error;
+  if (cell) foundCells.set(record.cell_index, record.rotation_deg);
   if (cell && gridActive()) await setCellState(cell, '1');
   currentFoundCount += 1;
   updateProgressBar();

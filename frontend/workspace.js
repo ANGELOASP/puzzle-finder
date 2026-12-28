@@ -200,6 +200,7 @@ const Workspace = (() => {
       form.append('top_k', '5');
       if (grid.scanMap) form.append('scan_map', grid.scanMap);
       if (calib.length) form.append('calib', JSON.stringify(calib));
+      if (foundCells.size) form.append('placed', [...foundCells].map(([cell, turn]) => `${cell}:${turn}`).join(','));
       if (p.width_cm > 0) form.append('piece_mm', String((p.width_cm * 10) / p.cols));
       return form;
     };
