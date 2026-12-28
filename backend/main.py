@@ -1,4 +1,8 @@
 import base64, contextvars, gc, hashlib, json, os, threading, time, urllib.error, urllib.request
+# Uma thread só, definida ANTES de carregar o numpy: o servidor tem uma fração de processador e as threads do OpenBLAS
+# (uma por núcleo da máquina) disputam entre si e multiplicam o gasto: medir a grade foi de 8 s para 1600 s de processador
+for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_name, "1")
 import cv2, numpy as np
 from collections import OrderedDict
 from typing import List, Optional
@@ -13,6 +17,8 @@ import piece_bank
 import hole_ring
 from paper import TablePhoto, balance_pieces_on_background
 from puzzle_engine import PuzzleEngine
+
+cv2.setNumThreads(1)
 
 # A foto da mesa vai em alta resolução (centenas de peças pequenas): até ~3000 px ≈ 2-5 MB
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
