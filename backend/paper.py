@@ -157,6 +157,16 @@ def white_balance(img_bgr):
     return np.clip(f * gains, 0, 255).astype(np.uint8), gains
 
 
+def _channel_medians(img_bgr, mask):
+    """Mediana de cada canal nos pixels de `mask`, pelo histograma (o mesmo valor de np.median, sem ordenar milhões)."""
+    out = []
+    for c in range(3):
+        cum = np.cumsum(cv2.calcHist([img_bgr], [c], mask, [256], [0, 256]).ravel().astype(np.int64))
+        n = int(cum[-1])
+        out.append((np.searchsorted(cum, (n - 1) // 2 + 1) + np.searchsorted(cum, n // 2 + 1)) / 2)
+    return np.array(out, np.float32)
+
+
 def balance_pieces_on_background(img_bgr, pieces):
     """
     Folha (ou mesa clara) ocupando a foto, sem os cantos à vista: o fundo em volta das peças ainda é o
@@ -172,18 +182,18 @@ def balance_pieces_on_background(img_bgr, pieces):
     free = cv2.erode(free, np.ones((15, 15), np.uint8))
     if free.sum() < 0.2 * free.size:
         return None
-    bg = img_bgr[free > 0].astype(np.float32)
-    ref = np.median(bg, axis=0)
+    ref = _channel_medians(img_bgr, free)
     lab = cv2.cvtColor(ref.reshape(1, 1, 3).astype(np.uint8), cv2.COLOR_BGR2LAB).reshape(3).astype(np.float32)
     tint = float(np.hypot(lab[1] - 128, lab[2] - 128))
     # Só fundo claro e quase neutro (papel, mesa branca); mesa escura ou de madeira não é referência
     if lab[0] < LIGHT_BG_MIN_L or tint > LIGHT_BG_MAX_TINT:
         return None
     gains = np.clip(ref.mean() / np.maximum(ref, 1.0), 1.0 / MAX_GAIN, MAX_GAIN)
+    table = np.clip(np.arange(256, dtype=np.float32)[:, None] * gains, 0, 255).astype(np.uint8).reshape(1, 256, 3)
     for p in pieces:
         for key in ("crop", "upright"):
             if p.get(key) is not None:
-                p[key] = np.clip(p[key].astype(np.float32) * gains, 0, 255).astype(np.uint8)
+                p[key] = cv2.LUT(p[key], table)
     return gains
 
 

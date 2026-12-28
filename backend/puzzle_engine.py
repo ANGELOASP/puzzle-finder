@@ -64,27 +64,59 @@ SHADOW_MIN_RATIO = 0.55
 
 def _lab_dist(a, b):
     """Distância de cor pixel a pixel entre `a` e o fundo `b`, com a luz pesando pouco no sentido impossível para uma peça."""
-    dl = a[..., 0] - b[..., 0]
-    ab2 = ((a[..., 1] - b[..., 1]) * LAB_WEIGHTS[1]) ** 2 + ((a[..., 2] - b[..., 2]) * LAB_WEIGHTS[2]) ** 2
-    light = b[..., 0] > LIGHT_TABLE_L
+    al, bl = a[..., 0], b[..., 0]
+    diff = cv2.subtract(a, b)
+    dl = diff[..., 0]
+    ab2 = cv2.transform(cv2.multiply(diff, diff), np.array([[0.0, LAB_WEIGHTS[1] ** 2, LAB_WEIGHTS[2] ** 2]]))
+    light, darker = bl > LIGHT_TABLE_L, dl < 0
     # Sombra numa mesa clara: escurece um pouco, sem mudar o tom do fundo (a luz da sombra puxa um
     # pouco o tom: pesa só metade). Peça cinza-escura escurece muito mais e não entra aqui
-    shadow = light & (dl < 0) & (a[..., 0] > SHADOW_MIN_RATIO * b[..., 0]) & (ab2 < SHADOW_MAX_AB ** 2)
-    wrong = ((b[..., 0] < DARK_TABLE_L) & (dl < 0)) | (light & (dl > 0))
-    wl = np.where(shadow, np.float32(SHADOW_L_WEIGHT), np.where(wrong, np.float32(WRONG_WAY_L_WEIGHT), np.float32(1.0)))
-    return np.sqrt((dl * wl) ** 2 + ab2 * np.where(shadow, np.float32(0.25), np.float32(1.0)))
+    shadow = light & darker & (al > SHADOW_MIN_RATIO * bl) & (ab2 < SHADOW_MAX_AB ** 2)
+    wrong = ((bl < DARK_TABLE_L) & darker) | (light & (dl > 0))
+    # Peso de cada caso (0 = normal, 1 = sentido errado, 2 = sombra) ao quadrado, por tabela
+    case = np.where(shadow, np.uint8(2), wrong.view(np.uint8))
+    out = cv2.multiply(dl, dl)
+    out *= cv2.LUT(case, _L_WEIGHT_SQ)
+    ab2 *= cv2.LUT(case, _AB_WEIGHT_SQ)
+    out += ab2
+    return cv2.sqrt(out)
+
+
+def _weight_table(*values):
+    table = np.ones(256, np.float32)
+    table[:len(values)] = values
+    return table
+
+
+_L_WEIGHT_SQ = _weight_table(1.0, WRONG_WAY_L_WEIGHT ** 2, SHADOW_L_WEIGHT ** 2)
+_AB_WEIGHT_SQ = _weight_table(1.0, 1.0, 0.25)
+
+
+def _wide_blur(img, sigma):
+    """
+    Desfoque gaussiano. O resultado de um desfoque largo não tem detalhes: com `sigma` grande, é feito numa imagem menor
+    (sigma de pelo menos 4 px nela) e ampliado, dezenas de vezes mais rápido e com diferença desprezível.
+    """
+    f = int(sigma // 4)
+    if f < 2:
+        return cv2.GaussianBlur(img, (0, 0), sigma)
+    h, w = img.shape[:2]
+    sw, sh = max(1, round(w / f)), max(1, round(h / f))
+    small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
+    # Espelha na beira da imagem (REFLECT), não no centro do pixel da ponta: na imagem menor ele tem `f` px de largura
+    small = cv2.GaussianBlur(small, (0, 0), sigma * sw / w, sigmaY=sigma * sh / h, borderType=cv2.BORDER_REFLECT)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
 def _masked_blur(img, mask, sigma):
     """Média gaussiana só dos pixels de `mask`; onde não há nenhum por perto, usa uma escala 4× maior."""
     m = mask.astype(np.float32)
-    num = cv2.GaussianBlur(img * m[..., None], (0, 0), sigma)
-    den = cv2.GaussianBlur(m, (0, 0), sigma)
+    known = img * m[..., None]
+    num, den = _wide_blur(known, sigma), _wide_blur(m, sigma)
     out = num / np.maximum(den, 1e-6)[..., None]
     weak = den < 0.05
     if weak.any():
-        num2 = cv2.GaussianBlur(img * m[..., None], (0, 0), sigma * 4)
-        den2 = cv2.GaussianBlur(m, (0, 0), sigma * 4)
+        num2, den2 = _wide_blur(known, sigma * 4), _wide_blur(m, sigma * 4)
         out[weak] = (num2 / np.maximum(den2, 1e-6)[..., None])[weak]
     return out
 
@@ -377,14 +409,17 @@ class PuzzleEngine:
             # ... e, com o tamanho da peça conhecido, o limiar baixo só vale rente à parte forte: a
             # borda da peça fica precisa, e um gradiente de luz encostado numa peça não gruda nela.
             # (O fechamento tapa detalhes claros do desenho, que não passam do limiar forte.)
-            kc = int(max(3, round(STRONG_CLOSE * piece_size))) | 1
-            kd = int(max(3, round(STRONG_REACH * piece_size))) | 1
-            near = cv2.morphologyEx(strong, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
+            # Esse alcance é folgado: com peças grandes, meia resolução basta.
+            z = 2 if piece_size >= 80 else 1
+            near = cv2.dilate(strong, np.ones((2, 2), np.uint8))[::2, ::2] if z == 2 else strong
+            kc = int(max(3, round(STRONG_CLOSE * piece_size / z))) | 1
+            kd = int(max(3, round(STRONG_REACH * piece_size / z))) | 1
+            near = cv2.morphologyEx(near, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kc, kc)))
             near = cv2.dilate(near, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kd, kd)))
-            fg &= near
+            fg &= cv2.resize(near, (w, h), interpolation=cv2.INTER_NEAREST) if z == 2 else near
         n, cc = cv2.connectedComponents(fg, connectivity=8)
         keep = np.zeros(n, bool)
-        keep[np.unique(cc[strong > 0])] = True
+        keep[cc[strong > 0]] = True
         keep[0] = False
         return keep[cc].astype(np.uint8) * 255
 
