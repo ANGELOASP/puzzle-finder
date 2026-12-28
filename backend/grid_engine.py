@@ -674,6 +674,13 @@ def _photo_light(raw, base, weights, dist, cells, idx, photos, places, share):
     return out
 
 
+def missing_cells(cols, rows, scan_map=None):
+    """Índices das células possíveis: as que faltam no mapa ou, sem mapa, todas."""
+    if scan_map and len(scan_map) == cols * rows and "0" in scan_map:
+        return np.array([i for i, ch in enumerate(scan_map) if ch != "1"])
+    return np.arange(cols * rows)
+
+
 def fit_pieces(box_rect, cols, rows, pieces, scan_map=None, color_tf=None):
     """
     Compara todas as peças com todas as células. Devolve (peças usadas, distância (peças, 4 giros, células), índices das
@@ -681,23 +688,23 @@ def fit_pieces(box_rect, cols, rows, pieces, scan_map=None, color_tf=None):
     """
     found = [(i, _fit_piece(p)) for i, p in enumerate(pieces)]
     used = [i for i, f in found if f is not None]
-    if scan_map and len(scan_map) == cols * rows and "0" in scan_map:
-        idx = np.array([i for i, ch in enumerate(scan_map) if ch != "1"])
-    else:
-        idx = np.arange(cols * rows)
+    idx = missing_cells(cols, rows, scan_map)
     if not used:
         return [], np.zeros((0, 4, cols * rows), np.float32), idx, np.zeros((0, 4, cols * rows), bool)
     raw = [found[i][1][0] for i in used]
     weights = [found[i][1][1] for i in used]
     base = raw if color_tf is None else [np.clip(d @ color_tf.a.T + color_tf.c, 0, 255).astype(np.float32) for d in raw]
     cells = _fit_cells(box_rect, cols, rows)
-    expected = [expected_flats(cols, rows, j % cols, j // cols) for j in range(cols * rows)]
+    # Quase todas as células esperam os mesmos lados retos: compara uma vez por grupo, não por célula
+    groups = {}
+    for j in range(cols * rows):
+        groups.setdefault(frozenset(expected_flats(cols, rows, j % cols, j // cols)), []).append(j)
     flats_ok = np.zeros((len(used), 4, cols * rows), bool)
     for n, i in enumerate(used):
         flats = piece_flats(pieces[i].get("upright_mask"))
         for k in range(4):
             turned = rotate_sides(flats, k * 90)
-            flats_ok[n, k] = [turned == e for e in expected]
+            flats_ok[n, k, groups.get(frozenset(turned), [])] = True
     penalty = np.where(flats_ok, 0, FIT_FLAT_PENALTY).astype(np.float32)
     photos = [pieces[i].get("photo", 0) for i in used]
     places = np.array([pieces[i].get("centroid", (0, 0)) for i in used], np.float32)
@@ -889,24 +896,47 @@ def warp_grid(box_rect, corners):
                                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
 
 
-def match_cell(box_rect, cols, rows, col, row, pieces, top_k=5, hole=None, color_tf=None, scan_map=None):
+class FitTable:
     """
-    Ordena as peças da mesa para a célula (col, row) da arte.
+    Comparação pronta de todas as peças de um lote com todas as células (fit_pieces). Ela não depende da célula procurada,
+    então serve às próximas buscas com as mesmas fotos. Guarda só números (cerca de 5 MB por 300 peças em 2000 células).
+    """
+
+    def __init__(self, used, dist, flats_ok):
+        self.used = used
+        self.cells = dist.shape[2]
+        self.dist = dist.astype(np.float16)
+        self.flats = np.packbits(flats_ok, axis=2)
+        self.shapes = None   # formato dos lados, medido só quando uma busca traz o formato do buraco
+        self.nbytes = self.dist.nbytes + self.flats.nbytes
+
+
+def match_cell(box_rect, cols, rows, col, row, pieces, top_k=5, hole=None, color_tf=None, scan_map=None):
+    """Compara as peças com a arte e ordena para a célula (col, row): ver rank_cell."""
+    used, dist, idx, flats_ok = fit_pieces(box_rect, cols, rows, pieces, scan_map, color_tf)
+    return rank_cell(FitTable(used, dist, flats_ok), idx, row * cols + col, pieces, top_k, hole)
+
+
+def rank_cell(table, idx, cell, pieces, top_k=5, hole=None):
+    """
+    Ordena as peças da mesa para a célula `cell` (índice na arte), com a comparação pronta. `idx`: ver missing_cells.
     `hole`: formato do buraco no tabuleiro (hole_shapes), se conhecido — cada lado que não bate com
     a peça naquela rotação pesa HOLE_MISMATCH (filtro suave: a medida dos lados pode errar).
-    `color_tf`: ColorNormalizer das fotos da mesa para as cores da caixa (ponto de partida da calibração).
     Retorna lista (melhor primeiro) de dict(piece, rotation, score, distance, flats_ok, shape_ok).
     """
-    used, dist, idx, flats_ok = fit_pieces(box_rect, cols, rows, pieces, scan_map, color_tf)
+    used = table.used
     if not used:
         return []
-    cell = row * cols + col
+    dist = table.dist.astype(np.float32)
+    flats_ok = (table.flats[:, :, cell // 8] >> (7 - cell % 8)) & 1
     best = dist.min(1)
     near = best[:, cell] - _relative(best, idx)[:, cell]
     use_hole = bool(hole) and any(v is not None for v in hole.values())
+    if use_hole and table.shapes is None:
+        table.shapes = [side_shapes(pieces[i].get("upright_mask")) for i in used]
     results = []
     for n, i in enumerate(used):
-        shapes = side_shapes(pieces[i].get("upright_mask")) if use_hole else None
+        shapes = table.shapes[n] if use_hole else None
         options = []
         for k in range(4):
             miss = shape_mismatches(shapes, hole, k * 90) if use_hole else None
@@ -915,7 +945,7 @@ def match_cell(box_rect, cols, rows, col, row, pieces, top_k=5, hole=None, color
             options.append((factor / (1.0 + np.exp((rel - FIT_MID) / FIT_SOFT)), k, factor))
         score, k, factor = max(options)
         results.append({"piece": pieces[i], "rotation": k * 90, "score": float(score), "distance": float(dist[n, k, cell]),
-                        "flats_ok": bool(flats_ok[n, k, cell]), "shape_ok": None if not use_hole else factor == 1.0})
+                        "flats_ok": bool(flats_ok[n, k]), "shape_ok": None if not use_hole else factor == 1.0})
     results.sort(key=lambda x: x["score"], reverse=True)
     return results[:top_k]
 
@@ -1080,14 +1110,16 @@ def calibrated_normalizer(base_tf, box_rect, cols, rows, pairs):
     return LabAffine(a * t + (1 - a) * base_tf.a, a * c + (1 - a) * base_tf.c), n
 
 
-def locate_pieces(box_rect, cols, rows, pieces, scan_map=None, color_tf=None, top_k=5):
+def locate_pieces(box_rect, cols, rows, pieces, scan_map=None, color_tf=None, top_k=5, keep=None):
     """
     Para cada peça, as `top_k` células mais prováveis (entre as que faltam no mapa, se houver):
     lista paralela a `pieces` de [dict(col, row, rotation, distance, score)] ou None (peça sem silhueta).
     `score` 0..1 relativo: 1 = bem melhor que a 2ª opção daquela peça; `rotation`: quanto girar a peça
-    (sentido horário, como no match_cell).
+    (sentido horário, como no match_cell). `keep`: função que recebe a comparação pronta (FitTable) para guardar.
     """
-    used, dist, idx, _ = fit_pieces(box_rect, cols, rows, pieces, scan_map, color_tf)
+    used, dist, idx, flats_ok = fit_pieces(box_rect, cols, rows, pieces, scan_map, color_tf)
+    if keep:
+        keep(FitTable(used, dist, flats_ok))
     results = [None] * len(pieces)
     for n, i in enumerate(used):
         best = dist[n].min(0)[idx]
