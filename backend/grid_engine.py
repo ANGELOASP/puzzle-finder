@@ -731,6 +731,9 @@ ALIGN_MIN_PIECES = 12     # peças no reticulado para confiar nele
 ALIGN_ENOUGH = 40
 ALIGN_PERSPECTIVE = 4.0   # quanto a perspectiva é freada: com poucas peças o ajuste fica sem ela
 ALIGN_RANGE = 0.08        # quanto o passo real pode diferir do marcado
+ALIGN_SHARP = 0.4         # foto com peças menores que isto × as da foto mais próxima não ajuda a medir (só gasta tempo)
+ALIGN_PLACED_NCC = 0.4    # peça vista no reticulado com esta semelhança já conta para reconhecer uma casa confirmada
+ALIGN_PLACED_ENOUGH = 10  # com tantas casas confirmadas, a numeração do mapa só muda com certeza
 ALIGN_TOLERANCE = 0.45    # células: desvio menor que isto fica como está (não reajusta a cada busca)
 
 
@@ -837,32 +840,63 @@ def _pair_votes(art, cols, rows, pairs):
     return votes
 
 
-def align_grid(box_rect, cols, rows, pieces, pairs=None):
+def _sharpest_first(pieces):
+    """
+    Peças em ordem de uso na medição: sorteadas dentro de cada foto, começando pelas fotos em que elas aparecem maiores.
+    Numa foto tirada de longe quase nenhuma peça é reconhecida; misturada às outras, ela tomava o lugar das nítidas.
+    """
+    photos = {}
+    for i in np.random.default_rng(0).permutation(len(pieces)):
+        box = body_box(pieces[i]["upright_mask"]) if pieces[i].get("upright") is not None else None
+        if box is not None:
+            photos.setdefault(pieces[i].get("photo", 0), []).append((pieces[i], box[2]))
+    size = {photo: float(np.median([side for _, side in found])) for photo, found in photos.items()}
+    near = sorted((photo for photo in photos if size[photo] >= ALIGN_SHARP * max(size.values())), key=lambda photo: -size[photo])
+    return [p for photo in near for p, _ in photos[photo]]
+
+
+def align_grid(box_rect, cols, rows, pieces, pairs=None, placed=None):
     """
     Grade real medida pelas peças. Devolve None (não deu para medir) ou dict(
       corners: 4 cantos da grade real em frações da arte recebida (sup. esq., sup. dir., inf. dir., inf. esq.),
       moved: True se a grade marcada precisa de correção, sure: True se a 1ª linha e a 1ª coluna são conhecidas).
     O reticulado sozinho não diz qual é a 1ª coluna/linha: isso vem das peças confirmadas, das de borda e, sem
     nada disso, da posição que melhor cobre a foto. O mapa não ajuda: ele foi escaneado com a mesma grade errada.
+    `placed`: casas já confirmadas {índice da célula: giro da peça}. As fotos costumam mostrar peças que depois foram
+    encaixadas; cair numa casa confirmada, no mesmo giro, quase nunca é acaso.
     """
-    usable = [p for p in pieces if p.get("upright") is not None and body_box(p["upright_mask"]) is not None]
-    order = np.random.default_rng(0).permutation(len(usable))[:ALIGN_MAX_PIECES]
-    spots, mine = [], []
+    order = _sharpest_first(pieces)[:ALIGN_MAX_PIECES]
+    spots, mine, seen, grid = [], [], [], None
     for start in range(0, len(order), ALIGN_BATCH):
-        batch = [usable[i] for i in order[start:start + ALIGN_BATCH] if _fit_piece(usable[i]) is not None]
+        batch = [p for p in order[start:start + ALIGN_BATCH] if _fit_piece(p) is not None]
         for p, s in zip(batch, _free_spots(box_rect, cols, rows, batch)):
+            if s[3] >= ALIGN_PLACED_NCC:
+                seen.append(s)
             if s[3] >= ALIGN_MIN_NCC and s[4] >= ALIGN_MIN_GAP:
                 spots.append(s)
                 mine.append(p)
-        if len(spots) >= ALIGN_ENOUGH:
-            break
+        if len(spots) >= ALIGN_ENOUGH or start + ALIGN_BATCH >= len(order):
+            grid = _numbered_grid(box_rect, cols, rows, spots, mine, seen, pairs, placed)
+            if grid is None or grid["sure"] or not grid["moved"] or not placed:
+                return grid
+            # A numeração ainda é palpite: mais peças podem cair em casas confirmadas
+    if grid and len(placed) >= ALIGN_PLACED_ENOUGH:
+        return None  # trocar a 1ª coluna ou linha no palpite desencontraria o mapa das casas já confirmadas
+    return grid
+
+
+def _numbered_grid(box_rect, cols, rows, spots, mine, seen, pairs, placed):
+    """Resultado do align_grid para as peças já procuradas: o reticulado delas e qual é a 1ª coluna e a 1ª linha."""
     found = _lattice(spots)
     if found is None:
         return None
     hom, index, keep = found
     flats = [rotate_sides(piece_flats(p.get("upright_mask")), s[2]) for p, s in zip(mine, spots)]
+    back = np.linalg.inv(hom)
+    near = [(*np.round(at).astype(int), s[2]) for s in seen if placed for at in [_at(back, s[0], s[1])]
+            if np.abs(at - np.round(at)).max() < 0.2]
     options = []
-    base = np.round(_at(np.linalg.inv(hom), 0.5, 0.5)).astype(int)
+    base = np.round(_at(back, 0.5, 0.5)).astype(int)
     k = min(1.0, 16 * cols / box_rect.shape[1])
     small = cv2.resize(box_rect, None, fx=k, fy=k, interpolation=cv2.INTER_AREA) if pairs else None
     for dr in range(-2, 3):
@@ -876,15 +910,19 @@ def align_grid(box_rect, cols, rows, pieces, pairs=None):
             proof = 0.0
             for (c, r), f in zip(cells, (f for f, k in zip(flats, keep) if k)):
                 proof += 0 if not f else 2.0 if f == expected_flats(cols, rows, c, r) else -2.0
+            for c, r, turn in near:
+                c, r = c - first[0], r - first[1]
+                if 0 <= c < cols and 0 <= r < rows and placed.get(int(r * cols + c)) == turn:
+                    proof += 2.0
             if pairs:
                 proof += 2.0 * _pair_votes(warp_grid(small, corners), cols, rows, pairs)
-            options.append((proof - 0.5 * float((off ** 2).mean()), proof, corners, float(off.max())))
+            options.append((proof - 0.5 * float((off ** 2).mean()), corners, float(off.max())))
     if not options:
         return None
     options.sort(key=lambda o: o[0], reverse=True)
-    _, proof, corners, off = options[0]
+    score, corners, off = options[0]
     return {"corners": [[float(x), float(y)] for x, y in corners], "moved": off > ALIGN_TOLERANCE,
-            "sure": len(options) == 1 or proof - max(o[1] for o in options[1:]) >= 3.0, "pieces": int(keep.sum())}
+            "sure": len(options) == 1 or score - options[1][0] >= 3.0, "pieces": int(keep.sum())}
 
 
 def warp_grid(box_rect, corners):

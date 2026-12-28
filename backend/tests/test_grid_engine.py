@@ -124,3 +124,54 @@ def test_right_grid_is_kept_and_wrong_art_measures_nothing(monkeypatch):
     other = np.random.default_rng(9).integers(20, 235, (rows * 3, cols * 3, 3)).astype(np.float32)
     other = np.clip(cv2.resize(other, (art.shape[1], art.shape[0]), interpolation=cv2.INTER_CUBIC), 0, 255).astype(np.uint8)
     assert grid_engine.align_grid(other, cols, rows, pieces) is None
+
+
+def shifted_photo():
+    """Foto da caixa com a arte uma coluna fora do lugar: (foto, colunas, linhas, peças, casa e giro certos de cada uma)."""
+    art, cols, rows, pieces, cells = big_puzzle()
+    h, w = art.shape[:2]
+    off = 0.8 / cols  # a grade marcada fica mais perto da numeração errada (0,2 coluna) que da certa (0,8)
+    photo = grid_engine.warp_grid(art, [(x + off, y) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))])
+    inner = [i for i, (c, r) in enumerate(cells) if 2 < c < cols - 3 and 2 < r < rows - 3]
+    rng = np.random.default_rng(7)
+    turned, placed = [], {}
+    for i in inner:
+        k = int(rng.integers(4))
+        up, mask = (np.rot90(pieces[i][name], k).copy() for name in ("upright", "upright_mask"))
+        turned.append({**pieces[i], "crop": up, "mask": mask, "upright": up, "upright_mask": mask})
+        placed[cells[i][1] * cols + cells[i][0]] = k * 90
+    return photo, cols, rows, turned, placed
+
+
+def test_confirmed_cells_tell_the_first_column(monkeypatch):
+    ignore_borders(monkeypatch)
+    photo, cols, rows, pieces, placed = shifted_photo()
+    left = lambda grid: grid["corners"][0][0] * cols
+    guess = grid_engine.align_grid(photo, cols, rows, pieces)  # sem as casas confirmadas, erra a coluna
+    assert not guess["sure"] and abs(left(guess) - 0.2) < 0.3
+    known = dict(list(placed.items())[::3])
+    grid = grid_engine.align_grid(photo, cols, rows, pieces, placed=known)
+    assert grid["sure"] and abs(left(grid) + 0.8) < 0.3
+
+
+def test_guessed_numbering_does_not_move_a_map_with_confirmed_cells(monkeypatch):
+    ignore_borders(monkeypatch)
+    art, cols, rows, pieces, cells = big_puzzle()
+    photo = grid_engine.warp_grid(art, [(x + 0.5 / cols, y) for x, y in ((0, 0), (1, 0), (1, 1), (0, 1))])
+    inner = [p for p, (c, r) in zip(pieces, cells) if 2 < c < cols - 3 and 2 < r < rows - 3]
+    assert grid_engine.align_grid(photo, cols, rows, inner)["moved"]
+    # casas confirmadas que nenhuma destas fotos mostra (giro impossível): não decidem nada
+    assert grid_engine.align_grid(photo, cols, rows, inner, placed={i: -1 for i in range(20)}) is None
+
+
+def test_far_photo_does_not_hide_the_sharp_one(monkeypatch):
+    ignore_borders(monkeypatch)
+    art, cols, rows, pieces, _ = big_puzzle()
+    tiny = []
+    for _ in range(4):
+        for p in pieces:
+            up, mask = (cv2.resize(p[k], None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA) for k in ("upright", "upright_mask"))
+            tiny.append({**p, "upright": up, "upright_mask": mask, "photo": 1})
+    order = grid_engine._sharpest_first(tiny + pieces)
+    assert len(order) == len(pieces) and all(p["photo"] == 0 for p in order)
+    assert grid_engine.align_grid(art, cols, rows, tiny + pieces)
