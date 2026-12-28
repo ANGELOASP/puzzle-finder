@@ -772,7 +772,7 @@ const Workspace = (() => {
       return;
     }
     state.cmp = {
-      kind: 'find', mode: extra.mode || 'art', turn: extra.turn ?? null, cell, items: data.candidates, index: 0, confident: data.confident, hole: data.hole, photos: data.photos,
+      kind: 'find', mode: extra.mode || 'art', turn: extra.turn ?? null, artTurn: Boolean(data.art_used), cell, items: data.candidates, index: 0, confident: data.confident, hole: data.hole, photos: data.photos,
       partial: Boolean(data.partial),
       searchMetrics: data.search_metrics || null,
       remaining: extra.remaining || 0, more: extra.more || null, rejectedSigs: new Set(), loadingMore: false,
@@ -840,9 +840,9 @@ const Workspace = (() => {
     return c.kind === 'find' ? c.cell : { col: c.items[c.index].col, row: c.items[c.index].row };
   }
 
-  // Giro da peça em relação à arte. O da busca local vem em relação à foto do buraco: soma o giro que endireita a foto
-  // (sem ele, continua valendo só para a foto)
-  const turnOf = (c, item) => (item.rotation_deg + (c.turn || 0)) % 360;
+  // Giro da peça em relação à arte. Na busca local que não usou a arte ele vem em relação à foto do buraco: soma o giro que
+  // endireita a foto (sem ele, continua valendo só para a foto)
+  const turnOf = (c, item) => (item.rotation_deg + (c.artTurn ? 0 : c.turn || 0)) % 360;
 
   function renderCompare() {
     const c = state.cmp;
@@ -898,7 +898,9 @@ const Workspace = (() => {
       const h = holeLabel(c.hole);
       if (h) notes.push(h);
     }
-    if (fit && c.turn === null) notes.push('Não deu para endireitar a foto do buraco: ela e o giro da peça estão como você fotografou.');
+    if (fit && c.turn === null) notes.push(c.artTurn
+      ? 'Não deu para endireitar a foto do buraco. O giro da peça é o da arte da caixa.'
+      : 'Não deu para endireitar a foto do buraco: ela e o giro da peça estão como você fotografou.');
     if (item.shape_ok === false) notes.push('As abas e encaixes desta peça não batem com o buraco.');
     if (item.edge_ok === false) notes.push('Os lados retos desta peça não batem com a posição na borda.');
     $('cmpNote').textContent = notes.join(' ');
@@ -1145,8 +1147,8 @@ const Workspace = (() => {
       await registerFound({ cell, rotation: turnOf(c, item) });
       logDecision(c, item, 'hit');
       const sig = c.kind === 'find' ? item.sig : c.piece.sig;
-      // Na busca local o giro em relação à arte nem sempre é conhecido: não serve para calibrar a cor
-      if (!(c.kind === 'find' && c.mode === 'hole')) calibAdd(sig, cell, item.rotation_deg);
+      // Busca local sem a arte: o giro em relação a ela nem sempre é conhecido, não serve para calibrar a cor
+      if (!(c.kind === 'find' && c.mode === 'hole' && !c.artTurn)) calibAdd(sig, cell, item.rotation_deg);
       // Marca a peça como encaixada no localizador (venha a confirmação de onde vier) e confere se a foto acabou
       let piece = c.kind === 'locate' ? c.piece : null;
       if (!piece && sig && state.located) piece = state.located.pieces.find((pc) => pc.sig === sig) || null;

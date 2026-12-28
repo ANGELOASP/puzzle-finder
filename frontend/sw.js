@@ -1,4 +1,4 @@
-const CACHE_NAME = 'puzzlefinder-v34';
+const CACHE_NAME = 'puzzlefinder-v35';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',

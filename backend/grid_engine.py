@@ -52,6 +52,7 @@ HOLE_LEAK = 0.2
 HOLE_MISMATCH = 0.85
 # ... contando no máximo estes lados: 3-4 lados "errados" costumam ser a peça endireitada errado, não outra peça
 HOLE_MAX_MISMATCHES = 2
+OUTLINE_OK = 0.5              # peso do contorno abaixo do qual a peça aparece como "não bate com o buraco"
 
 
 def _block_means(lab, x0, y0, w, h, blocks=3):
@@ -993,11 +994,13 @@ def match_cell(box_rect, cols, rows, col, row, pieces, top_k=5, hole=None, color
     return rank_cell(FitTable(used, dist, flats_ok), idx, row * cols + col, pieces, top_k, hole)
 
 
-def rank_cell(table, idx, cell, pieces, top_k=5, hole=None):
+def rank_cell(table, idx, cell, pieces, top_k=5, hole=None, outline=None):
     """
     Ordena as peças da mesa para a célula `cell` (índice na arte), com a comparação pronta. `idx`: ver missing_cells.
     `hole`: formato do buraco no tabuleiro (hole_shapes), se conhecido — cada lado que não bate com
     a peça naquela rotação pesa HOLE_MISMATCH (filtro suave: a medida dos lados pode errar).
+    `outline`: (nº de peças, 4) com o peso do contorno da peça, em cada giro, na foto de perto do buraco
+    (local_search.outline_weights). Vale no lugar de `hole`.
     Retorna lista (melhor primeiro) de dict(piece, rotation, score, distance, flats_ok, shape_ok).
     """
     used = table.used
@@ -1007,7 +1010,7 @@ def rank_cell(table, idx, cell, pieces, top_k=5, hole=None):
     flats_ok = (table.flats[:, :, cell // 8] >> (7 - cell % 8)) & 1
     best = dist.min(1)
     near = best[:, cell] - _relative(best, idx)[:, cell]
-    use_hole = bool(hole) and any(v is not None for v in hole.values())
+    use_hole = outline is None and bool(hole) and any(v is not None for v in hole.values())
     if use_hole and table.shapes is None:
         table.shapes = [side_shapes(pieces[i].get("upright_mask")) for i in used]
     results = []
@@ -1017,11 +1020,13 @@ def rank_cell(table, idx, cell, pieces, top_k=5, hole=None):
         for k in range(4):
             miss = shape_mismatches(shapes, hole, k * 90) if use_hole else None
             factor = 1.0 if miss is None else HOLE_MISMATCH ** min(miss, HOLE_MAX_MISMATCHES)
+            if outline is not None:
+                factor = float(outline[i, k])
             rel = float(dist[n, k, cell] - near[n])
             options.append((factor / (1.0 + np.exp((rel - FIT_MID) / FIT_SOFT)), k, factor))
         score, k, factor = max(options)
         results.append({"piece": pieces[i], "rotation": k * 90, "score": float(score), "distance": float(dist[n, k, cell]),
-                        "flats_ok": bool(flats_ok[n, k]), "shape_ok": None if not use_hole else factor == 1.0})
+                        "flats_ok": bool(flats_ok[n, k]), "shape_ok": factor >= OUTLINE_OK if outline is not None else factor == 1.0 if use_hole else None})
     results.sort(key=lambda x: x["score"], reverse=True)
     return results[:top_k]
 
