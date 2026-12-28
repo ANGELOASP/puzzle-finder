@@ -205,6 +205,7 @@ const Search = (() => {
         calibration_pairs: data.calibration && Number(data.calibration.pairs) || 0,
       });
       if (data.box_key && grid.artBlob === artBlob) grid.artKey = data.box_key;
+      if (data.grid_checked && !data.grid_fix && grid.artBlob === artBlob) markGridChecked();
       if (data.grid_fix) gridFix = { ...data.grid_fix, puzzleId, artBlob };
       chunk.forEach((p, i) => {
         const info = (data.photos || [])[i];

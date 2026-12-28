@@ -175,3 +175,24 @@ def test_far_photo_does_not_hide_the_sharp_one(monkeypatch):
     order = grid_engine._sharpest_first(tiny + pieces)
     assert len(order) == len(pieces) and all(p["photo"] == 0 for p in order)
     assert grid_engine.align_grid(art, cols, rows, tiny + pieces)
+
+
+def test_piece_measures_are_reused_only_for_the_same_mask(monkeypatch):
+    _, _, _, pieces, _ = big_puzzle()
+    piece, calls = dict(pieces[0]), []
+    real = grid_engine.body_box
+    monkeypatch.setattr(grid_engine, "body_box", lambda mask: calls.append(1) or real(mask))
+    first = grid_engine._fit_piece(piece)
+    assert grid_engine._fit_piece(piece) is first and len(calls) == 1
+    smaller = {**piece, "upright_mask": cv2.erode(piece["upright_mask"], np.ones((9, 9), np.uint8))}
+    assert grid_engine._fit_piece(smaller) is not first and len(calls) == 2
+    assert grid_engine._body(smaller)[2] < grid_engine._body(piece)[2]
+
+
+def test_side_shapes_of_a_piece_with_tab_and_blank():
+    mask = np.zeros((140, 140), np.uint8)
+    mask[40:100, 40:100] = 255
+    cv2.circle(mask, (70, 32), 11, 255, -1)   # aba em cima
+    cv2.circle(mask, (92, 70), 11, 0, -1)     # encaixe à direita
+    assert grid_engine.side_shapes(mask) == {"top": "tab", "right": "blank", "bottom": "flat", "left": "flat"}
+    assert grid_engine.side_shapes(np.rot90(mask, -1).copy()) == {"right": "tab", "bottom": "blank", "left": "flat", "top": "flat"}

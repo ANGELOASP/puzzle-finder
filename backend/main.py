@@ -390,12 +390,15 @@ ALIGN_TRIES = 4
 _grids = OrderedDict()
 
 
-def aligned_art(box, art_key, cols, rows, pieces, pairs, photo_keys=None, placed=None):
+def aligned_art(box, art_key, cols, rows, pieces, pairs, photo_keys=None, placed=None, checked=False):
     """
-    (arte na grade real, correção para o app ou None). Os cantos que o usuário marcou raramente batem com as peças; o app
-    recebe os cantos corrigidos e passa a usá-los no mapa e nos recortes também. `photo_keys`: fotos deste lote; as que
+    (arte na grade real, correção para o app ou None, grade conferida?). Os cantos que o usuário marcou raramente batem
+    com as peças; o app recebe os cantos corrigidos e passa a usá-los no mapa e nos recortes também. `checked`: o app
+    avisa que esta grade já foi conferida numa busca anterior, e ela não é medida de novo (era 40% da 1ª busca). `photo_keys`: fotos deste lote; as que
     já não serviram para medir a grade não são tentadas de novo.
     """
+    if checked:
+        return box, None, True
     key = (art_key, cols, rows, bool(pairs), bool(placed))
     known = _grids.get(key)
     tried = known["tried"] if known else []
@@ -407,8 +410,8 @@ def aligned_art(box, art_key, cols, rows, pieces, pairs, photo_keys=None, placed
                 _grids.popitem(last=False)
     grid = known["grid"]
     if not grid or not grid["moved"]:
-        return box, None
-    return grid_engine.warp_grid(box, grid["corners"]), {"corners": grid["corners"], "sure": grid["sure"]}
+        return box, None, bool(grid and grid["sure"])
+    return grid_engine.warp_grid(box, grid["corners"]), {"corners": grid["corners"], "sure": grid["sure"]}, grid["sure"]
 
 
 # Comparações prontas (grid_engine.FitTable) das últimas buscas. A comparação de um lote de fotos vale para qualquer célula:
@@ -624,6 +627,7 @@ async def locate_pieces(
     top_k: int = Form(5),
     calib: Optional[str] = Form(None),
     placed: Optional[str] = Form(None),
+    grid_checked: bool = Form(False),
     photo_refs: Optional[str] = Form(None),
     user_id: Optional[str] = Depends(require_user),
 ):
@@ -638,15 +642,15 @@ async def locate_pieces(
         piece_mm = None
     pairs = parse_calib(calib, cols, rows)
     result = await run_in_threadpool(heavy(process_locate_pieces), tables, box_bytes, cols, rows, scan_map, piece_mm,
-                                     max(1, min(10, top_k)), pairs, art_key, parse_placed(placed, cols, rows))
+                                     max(1, min(10, top_k)), pairs, art_key, parse_placed(placed, cols, rows), grid_checked)
     result["box_key"] = art_key
     return result
 
 def process_locate_pieces(tables, box_bytes, cols, rows, scan_map, piece_mm, top_k, pairs=None, art_key=None,
-                          placed=None):
+                          placed=None, checked=False):
     box = img_bytes_to_cv2(box_bytes)
     photos, pieces = segment_tables(tables, piece_mm)
-    box, grid_fix = aligned_art(box, art_key, cols, rows, pieces, pairs, [p.key for p in photos], placed)
+    box, grid_fix, grid_checked = aligned_art(box, art_key, cols, rows, pieces, pairs, [p.key for p in photos], placed, checked)
     color_tf = grid_engine.color_normalizer(pieces, box, cols, rows, scan_map)
     color_tf, calib_used = grid_engine.calibrated_normalizer(color_tf, box, cols, rows, pairs)
     key = fit_key(art_key, cols, rows, grid_fix, photos)
@@ -682,6 +686,7 @@ def process_locate_pieces(tables, box_bytes, cols, rows, scan_map, piece_mm, top
     return {
         "pieces": out,
         "grid_fix": grid_fix,
+        "grid_checked": grid_checked,
         "pieces_detected": len(pieces),
         "calibration": {"pairs": calib_used, "color_normalizer_used": color_tf is not None},
         "photos": photos_summary(photos),
@@ -874,6 +879,7 @@ async def find_cell(
     piece_mm: Optional[float] = Form(None),
     calib: Optional[str] = Form(None),
     placed: Optional[str] = Form(None),
+    grid_checked: bool = Form(False),
     photo_refs: Optional[str] = Form(None),
     user_id: Optional[str] = Depends(require_user),
 ):
@@ -898,12 +904,12 @@ async def find_cell(
     pairs = parse_calib(calib, cols, rows)
     result = await run_in_threadpool(heavy(process_find_cell), tables, box_bytes, cols, rows, col, row,
                                      max(1, min(10, top_k)), annotate, hole_bytes, scan_map, piece_mm, pairs, art_key,
-                                     parse_placed(placed, cols, rows))
+                                     parse_placed(placed, cols, rows), grid_checked)
     result["box_key"] = art_key
     return result
 
 def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
-                      hole_bytes=None, scan_map=None, piece_mm=None, pairs=None, art_key=None, placed=None):
+                      hole_bytes=None, scan_map=None, piece_mm=None, pairs=None, art_key=None, placed=None, checked=False):
     timing = {}
     stage_started = time.perf_counter()
     box = img_bytes_to_cv2(box_bytes)
@@ -918,7 +924,7 @@ def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
                                        flats=grid_engine.expected_flats(cols, rows, col, row))
     timing["hole_shape_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     stage_started = time.perf_counter()
-    box, grid_fix = aligned_art(box, art_key, cols, rows, pieces, pairs, [p.key for p in photos], placed)
+    box, grid_fix, grid_checked = aligned_art(box, art_key, cols, rows, pieces, pairs, [p.key for p in photos], placed, checked)
     timing["align_grid_ms"] = round((time.perf_counter() - stage_started) * 1000, 1)
     stage_started = time.perf_counter()
     # Com `annotate` as peças vêm da foto inteira, não do cache, e a comparação guardada pode ser de outra separação
@@ -967,6 +973,7 @@ def process_find_cell(tables, box_bytes, cols, rows, col, row, top_k, annotate,
         "candidates": candidates,
         # Cantos da grade real (frações da arte enviada), quando os marcados não batem com as peças
         "grid_fix": grid_fix,
+        "grid_checked": grid_checked,
         # Formato do buraco usado no filtro (lado → "tab"/"blank"/"flat"/None), ou None
         "hole": hole,
         "timing": timing,

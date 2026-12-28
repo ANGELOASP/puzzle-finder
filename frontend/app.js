@@ -1352,6 +1352,7 @@ async function buildFindCellForm(tableItems, { annotate = true } = {}) {
   // Peças já confirmadas neste quebra-cabeça: o servidor aprende com elas a diferença de cor
   const calib = Workspace.calibPayload();
   if (calib.length) formData.append('calib', JSON.stringify(calib));
+  if (gridChecked()) formData.append('grid_checked', 'true');
   if (foundCells.size) formData.append('placed', [...foundCells].map(([cell, turn]) => `${cell}:${turn}`).join(','));
   try {
     const hole = await holeBlob();
@@ -2166,6 +2167,18 @@ async function editBoxCorners() {
   await saveBoxCorners(res.corners.map(([x, y]) => [Number(x.toFixed(5)), Number(y.toFixed(5))]));
 }
 
+// Grade já conferida pelo servidor com as peças: ele não precisa medir de novo nas próximas buscas. Vale só para estes
+// cantos: se alguém mudar a grade (aqui ou em outro aparelho), ela volta a ser medida
+const gridCheckedKey = () => `puzzle_grid_checked_${currentPuzzle.id}`;
+function gridChecked() {
+  try {
+    return Array.isArray(currentPuzzle.box_corners) && localStorage.getItem(gridCheckedKey()) === JSON.stringify(currentPuzzle.box_corners);
+  } catch (_) { return false; }
+}
+function markGridChecked() {
+  try { localStorage.setItem(gridCheckedKey(), JSON.stringify(currentPuzzle.box_corners)); } catch (_) { /* sem espaço: mede de novo */ }
+}
+
 // O servidor mediu a grade pelas próprias peças e ela não bate com os cantos marcados: usa a medida daqui em diante.
 // Devolve true se a grade mudou
 async function applyGridFix(fix) {
@@ -2173,6 +2186,7 @@ async function applyGridFix(fix) {
   if (!p || !fix || fix.puzzleId !== p.id || fix.artBlob !== grid.artBlob || !Array.isArray(p.box_corners)) return false;
   await saveBoxCorners(Grid.refineCorners(p.box_corners, fix.corners));
   if (currentPuzzle !== p) return false;
+  if (fix.sure) markGridChecked();
   notify(fix.sure
     ? 'Grade da arte ajustada pelas suas peças.'
     : 'Grade da arte ajustada pelas suas peças. Confira no mapa se a 1ª coluna e a 1ª linha estão certas.', 'success', 8000);
