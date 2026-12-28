@@ -1,4 +1,4 @@
-import base64, contextvars, gc, hashlib, json, os, threading, time, urllib.error, urllib.request
+import base64, contextvars, gc, hashlib, json, os, threading, time, urllib.error, urllib.request, uuid
 # Uma thread só, definida ANTES de carregar o numpy: o servidor tem uma fração de processador e as threads do OpenBLAS
 # (uma por núcleo da máquina) disputam entre si e multiplicam o gasto: medir a grade foi de 8 s para 1600 s de processador
 for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
@@ -109,6 +109,10 @@ def heavy(fn):
 
 app = FastAPI(title="PuzzleFinder API")
 
+# Muda a cada início do servidor (publicação, falta de memória, volta da hibernação). Vai em toda resposta: por ele o app
+# percebe que as comparações guardadas em memória se perderam e as prepara de novo
+SERVER_START = uuid.uuid4().hex[:12]
+
 
 @app.middleware("http")
 async def remember_request_id(request, call_next):
@@ -117,7 +121,9 @@ async def remember_request_id(request, call_next):
     auth = request.headers.get("authorization") or ""
     piece_bank.token_var.set(auth[7:] if auth.lower().startswith("bearer ") else None)
     piece_bank.puzzle_var.set((request.headers.get("x-puzzle-id") or "").lower() or None)
-    return await call_next(request)
+    response = await call_next(request)
+    response.headers["X-Server-Start"] = SERVER_START
+    return response
 
 
 @app.get("/api/bank-stats")
@@ -133,6 +139,7 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
+    expose_headers=["X-Server-Start"],
 )
 engine = PuzzleEngine()
 

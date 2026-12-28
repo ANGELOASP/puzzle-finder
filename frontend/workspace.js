@@ -526,7 +526,7 @@ const Workspace = (() => {
       text += confirmed === counted.length ? ' · todas conferidas ✓' : ` · ${confirmed} de ${counted.length} conferidas`;
       if (pending) text += ` · ${pending} sem contar`;
       const prep = Prepare.status();
-      if (prep) text += prep === 'working' ? ' · preparando a busca…' : ' · busca pronta';
+      if (prep) text += { working: ' · preparando a busca…', waking: ' · acordando o servidor…', ready: ' · busca pronta' }[prep];
     }
     $('countText').textContent = text;
     row.classList.remove('hidden');

@@ -169,12 +169,14 @@ const Search = (() => {
             }, body: await buildForm(chunk),
           }, timeoutMs);
           metrics.requestCount++;
+          Prepare.seen(response);
           return response;
         } finally { stop(); }
       };
       let res = await send();
-      if (res.status === 409) {
-        // O servidor não guardava mais essas fotos (reiniciou, ou o cache encheu): reenvia o arquivo delas
+      for (let again = 0; res.status === 409 && again < 2; again++) {
+        // O servidor não guardava mais essas fotos (reiniciou, ou o cache encheu): reenvia o arquivo delas. Até 2 vezes,
+        // porque ele confere primeiro as fotos e só depois a arte
         let missing = [];
         let missingBox = false;
         try {

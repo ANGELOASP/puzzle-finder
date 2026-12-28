@@ -177,6 +177,7 @@ async function checkApiHealth() {
   try {
     const res = await fetchWithTimeout(`${getApiUrl()}/healthz`, {}, 75000);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    Prepare.seen(res);
     setServiceStatus('api', 'ok', 'Online');
     hide(apiNotice, 'flex');
     return true;
