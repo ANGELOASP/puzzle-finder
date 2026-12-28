@@ -772,7 +772,7 @@ const Workspace = (() => {
       return;
     }
     state.cmp = {
-      kind: 'find', mode: extra.mode || 'art', cell, items: data.candidates, index: 0, confident: data.confident, hole: data.hole, photos: data.photos,
+      kind: 'find', mode: extra.mode || 'art', turn: extra.turn ?? null, cell, items: data.candidates, index: 0, confident: data.confident, hole: data.hole, photos: data.photos,
       partial: Boolean(data.partial),
       searchMetrics: data.search_metrics || null,
       remaining: extra.remaining || 0, more: extra.more || null, rejectedSigs: new Set(), loadingMore: false,
@@ -840,6 +840,10 @@ const Workspace = (() => {
     return c.kind === 'find' ? c.cell : { col: c.items[c.index].col, row: c.items[c.index].row };
   }
 
+  // Giro da peça em relação à arte. O da busca local vem em relação à foto do buraco: soma o giro que endireita a foto
+  // (sem ele, continua valendo só para a foto)
+  const turnOf = (c, item) => (item.rotation_deg + (c.turn || 0)) % 360;
+
   function renderCompare() {
     const c = state.cmp;
     const p = currentPuzzle;
@@ -864,18 +868,24 @@ const Workspace = (() => {
       $('cmpYesText').textContent = 'É aqui! Encaixei';
       $('cmpPieceCap').textContent = `foto ${c.piece.photo + 1}`;
     }
-    // Busca local: no lugar da arte da caixa, a própria foto do buraco com a peça candidata encaixada nele
+    // Busca local: ao lado da arte, a própria foto do buraco com a peça candidata encaixada nele, endireitada como a arte.
+    // A peça solta fica pequena, junto do giro
     const fit = c.kind === 'find' && c.mode === 'hole' && item.fit_base64;
-    $('cmpArt').classList.toggle('hidden', Boolean(fit));
     $('cmpFit').classList.toggle('hidden', !fit);
-    $('cmpArtLabel').textContent = fit ? 'No buraco' : 'Na caixa';
+    $('cmpPiece').classList.toggle('hidden', Boolean(fit));
+    $('cmpPieceSmallBox').classList.toggle('hidden', !fit);
+    $('cmpPieceLabel').textContent = fit ? 'No buraco' : 'Na foto';
     $('cmpArtCap').textContent = `nº ${n}`;
-    if (fit) $('cmpFit').src = `data:image/jpeg;base64,${item.fit_base64}`; else drawArt(cell);
+    drawArt(cell);
+    if (fit) {
+      $('cmpFit').src = `data:image/jpeg;base64,${item.fit_base64}`;
+      $('cmpFit').style.transform = `rotate(${c.turn || 0}deg)`;
+    }
 
-    const piece = $('cmpPiece');
+    const piece = $(fit ? 'cmpPieceSmall' : 'cmpPiece');
     piece.src = `data:image/jpeg;base64,${c.kind === 'find' ? item.thumb_base64 : c.piece.thumb_base64}`;
-    piece.style.transform = `rotate(${item.rotation_deg}deg)`;
-    $('cmpRotation').textContent = rotationLabel(item.rotation_deg);
+    piece.style.transform = `rotate(${turnOf(c, item)}deg)`;
+    $('cmpRotation').textContent = rotationLabel(turnOf(c, item));
 
     const badge = $('cmpBadge');
     badge.className = `chip ${conf === 'sure' ? 'chip-sure' : conf === 'maybe' ? 'chip-maybe' : 'chip-low'}`;
@@ -888,6 +898,7 @@ const Workspace = (() => {
       const h = holeLabel(c.hole);
       if (h) notes.push(h);
     }
+    if (fit && c.turn === null) notes.push('Não deu para endireitar a foto do buraco: ela e o giro da peça estão como você fotografou.');
     if (item.shape_ok === false) notes.push('As abas e encaixes desta peça não batem com o buraco.');
     if (item.edge_ok === false) notes.push('Os lados retos desta peça não batem com a posição na borda.');
     $('cmpNote').textContent = notes.join(' ');
@@ -1080,7 +1091,7 @@ const Workspace = (() => {
       conf,
       score: item.score,
       cell: cell.row * currentPuzzle.cols + cell.col,
-      rotation: item.rotation_deg,
+      rotation: turnOf(c, item),
       shapeOk: item.shape_ok,
       n: c.items.length,
       search_metrics: c.searchMetrics,
@@ -1131,10 +1142,10 @@ const Workspace = (() => {
     if (!currentPuzzle || !supabaseClient) return;
     btn.disabled = true;
     try {
-      await registerFound({ cell, rotation: item.rotation_deg });
+      await registerFound({ cell, rotation: turnOf(c, item) });
       logDecision(c, item, 'hit');
       const sig = c.kind === 'find' ? item.sig : c.piece.sig;
-      // A rotação da busca local é relativa à foto do buraco, não à arte: não serve para calibrar a cor
+      // Na busca local o giro em relação à arte nem sempre é conhecido: não serve para calibrar a cor
       if (!(c.kind === 'find' && c.mode === 'hole')) calibAdd(sig, cell, item.rotation_deg);
       // Marca a peça como encaixada no localizador (venha a confirmação de onde vier) e confere se a foto acabou
       let piece = c.kind === 'locate' ? c.piece : null;
